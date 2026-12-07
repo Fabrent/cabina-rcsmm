@@ -1,0 +1,207 @@
+// Aulario de mentira para las pruebas: imita las respuestas JSON del de CÓDEX
+// (mismos campos que leen sus js/*.js). Escucha solo en 127.0.0.1 y en un puerto libre.
+import { createServer } from 'node:http';
+import * as P from '../lib/plan.js';
+
+export const AULAS = [
+  { codigo: '101', nombre: 'Cabina 1', servicios: 'Piano vertical' },
+  { codigo: '102', nombre: 'Cabina 2', servicios: 'Piano vertical' },
+  { codigo: '103', nombre: 'Cabina 3', servicios: 'Piano de cola' },
+  { codigo: '201', nombre: 'Aula 20', servicios: 'Piano vertical, Atril' },
+];
+
+const SESION = 'CMU_X50_5_ALUM_4242_xyz';
+const aIso = (s) => {
+  const r = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
+  return r ? `${r[3]}-${r[2]}-${r[1]}` : null;
+};
+const aGuiones = (iso) => iso.split('-').reverse().join('-');
+
+export async function aularioFalso({
+  ahora,
+  diasVista = 7,
+  diasVistaReal = diasVista,
+  diasVistaNL = 0, // normas aparte para días no lectivos (el falso abre todos los días según diasVistaReal)
+  horasVista = 0,
+  adelantoMin = 0, // el plazo se abre estos minutos antes de las 00:00 (RCSMM: 120, a las 22:00 de la víspera)
+  avisoNoAbierto = 'Todavía no se puede reservar con tanta antelación',
+  usuario = 'lucia',
+  contrasena = 'buena',
+  reservas = [],
+} = {}) {
+  const st = {
+    llamadas: {},
+    busquedas: [], // { fecha, cuando }
+    reservas: reservas.map((r) => ({ propia: true, ...r })),
+    robar: new Set(), // aulas que «otra persona» coge justo antes
+    siguienteId: 9000,
+    // Fallos a la carta
+    // Por cada reserva, en orden: 'commit-502' | 'commit-colgar' | 'commit-raro' | 'ok-sin-lista'
+    // | 'commit-tardio' (responde 502 y la guarda justo después de la siguiente lectura de la lista)
+    // | 'tardio-aun-no' (igual, pero responde sin sigue_disponible y con un texto que parece «aún no se puede»)
+    fallosReserva: [],
+    avisoReserva: '', // texto que acompaña a un «no» al reservar (p. ej. el máximo de reservas)
+    formatoFecha: 'guiones', // fechas en la lista de reservas: 'guiones' (dd-mm-aaaa, como el real), 'iso' o 'raro'
+    tardia: null,
+    listaRotaEn: new Set(), // números de llamada (1, 2…) a la lista de reservas que responden sin «Usuarios»
+    llamadasLista: 0,
+    avisoBusqueda: '', // aviso que acompaña a la búsqueda aunque haya cabinas
+    anularRoto: false, // borrarDisponibilidad responde HTTP 500
+    listaCaida: false, // la lista de reservas responde HTTP 500
+    ajenasProgramadas: [], // { cuando (ISO), aula, fecha, desde, hasta }: otra persona la reserva a esa hora si sigue libre
+    caidoHasta: null, // ISO: hasta entonces la búsqueda responde HTTP 502 (Aulario saturado al abrir)
+    maxReservas: 0, // con tantas reservas tuyas, reservar dice «máximo de reservas» (0 = sin máximo)
+  };
+  const contar = (k) => (st.llamadas[k] = (st.llamadas[k] || 0) + 1);
+  const abierto = (iso, desde = '00:00') =>
+    horasVista > 0
+      ? P.instanteMadrid(iso, desde).getTime() - horasVista * 3600e3 <= ahora().getTime()
+      : iso <= P.sumarDias(P.fechaMadrid(new Date(ahora().getTime() + adelantoMin * 60000)), diasVistaReal);
+  const libre = (codigo, fecha, desde, hasta) =>
+    !st.reservas.some((r) => r.aula === codigo && r.fecha === fecha && P.aMin(r.desde) < P.aMin(hasta) && P.aMin(r.hasta) > P.aMin(desde));
+
+  const ajenasALaHora = () => {
+    const t = ahora().getTime();
+    for (const a of st.ajenasProgramadas.filter((x) => Date.parse(x.cuando) <= t)) {
+      st.ajenasProgramadas.splice(st.ajenasProgramadas.indexOf(a), 1);
+      if (libre(a.aula, a.fecha, a.desde, a.hasta)) st.reservas.push({ propia: false, id: String(st.siguienteId++), aula: a.aula, fecha: a.fecha, desde: a.desde, hasta: a.hasta });
+    }
+  };
+
+  const responder = (d) => {
+    ajenasALaHora();
+    if (d.fichero === 'selcentro.php') {
+      return {
+        Centros: [
+          { Centro: 'Conservatorio Profesional de Música de Getafe', IDCentro: '28111', ladb: '9' },
+          { Centro: 'Real Conservatorio Superior de Música de Madrid', IDCentro: '28027', ladb: '5' },
+        ],
+      };
+    }
+    if (d.fichero === 'login.php') {
+      if (d.id !== '5' || d.tipocentro !== 'CMU' || d.centro !== 'X50') return { error: 'centro' };
+      if (d.usuario !== usuario || d.contrasena !== contrasena) return { Clave: '' };
+      return { Clave: 4242, Pass: 'xyz', ROL: 'STUDENT' };
+    }
+    if (d.fichero === 'IdiomasTextos.php') return { Texto51: 'minutos', Texto52: 'Antelación', Texto53: 'días' };
+    if (d.alldata !== SESION) return {};
+    if (d.fichero === 'addpre.php' && !d.accion) {
+      return {
+        Aulas_ConfigGeneral: [
+          {
+            DiasVistaReservaAlumnos: horasVista > 0 ? 0 : diasVista,
+            HorasVistaReservaAlumnos: horasVista,
+            MaximoTiempoReservaAlumnos: 240,
+            MaximoNumeroReservaAlumnos: 2,
+            BloqueadoReservaAlumnos: 0,
+            BloqueadoHoyReservaAlumnos: 0,
+            ConfiguracionIndepentienteNoLectivos: diasVistaNL ? 1 : 0,
+            DiasVistaReservaAlumnosNL: diasVistaNL,
+            TextoAPPAlumnos: '<p>Normas: usa la cabina &amp; cuídala</p>',
+          },
+        ],
+        Usuarios: [{ NombreCompleto: 'GARCÍA LÓPEZ, LUCÍA' }],
+        Aulas_Servicios: [{ Codigo_AulaServicios: 'P', Descripcion: 'Piano' }],
+      };
+    }
+    if (d.fichero === 'addpre.php' && d.accion === 'buscarDisponibilidad') {
+      const fecha = aIso(d.datetimepicker1);
+      if (st.caidoHasta && ahora().getTime() < Date.parse(st.caidoHasta)) return { __http: 502 };
+      st.busquedas.push({ fecha, cuando: ahora().toISOString() });
+      if (!fecha || !abierto(fecha, d.datetimepicker2)) return { Aulas_Disponibles: [], avisoEstado: avisoNoAbierto };
+      const filas = [];
+      for (const a of AULAS) {
+        const base = { Aula: a.codigo, AulaDes: a.nombre, Servicios: a.servicios, AulaInfo: '' };
+        const ocupadas = st.reservas.filter((r) => r.aula === a.codigo && r.fecha === fecha);
+        if (!ocupadas.length) filas.push(base);
+        for (const r of ocupadas) filas.push({ ...base, Hora_Inicio: `${r.desde}:00`, Hora_Fin: `${r.hasta}:00` });
+      }
+      return { Aulas_Disponibles: filas, ...(st.avisoBusqueda ? { avisoEstado: st.avisoBusqueda } : {}) };
+    }
+    if (d.fichero === 'addpre.php' && d.accion === 'reservarDisponibilidad') {
+      if (d.contrasena !== contrasena) return { PasswordOK: { Clave: 0 } };
+      const fecha = aIso(d.datetimepicker1);
+      const [desde, hasta] = [d.datetimepicker2, d.datetimepicker3];
+      if (st.robar.delete(d.Codigo_Aula)) st.reservas.push({ propia: false, id: String(st.siguienteId++), aula: d.Codigo_Aula, fecha, desde, hasta });
+      if (st.avisoReserva) return { PasswordOK: { Clave: 4242 }, sigue_disponible: false, avisoEstado: st.avisoReserva };
+      if (st.maxReservas && st.reservas.filter((r) => r.propia).length >= st.maxReservas) {
+        return { PasswordOK: { Clave: 4242 }, sigue_disponible: false, avisoEstado: 'Ha superado el número máximo de reservas' };
+      }
+      if (!abierto(fecha, desde) || !libre(d.Codigo_Aula, fecha, desde, hasta)) return { PasswordOK: { Clave: 4242 }, sigue_disponible: false };
+      const fallo = st.fallosReserva.shift();
+      if (fallo === 'ok-sin-lista') return { PasswordOK: { Clave: 4242 }, sigue_disponible: true }; // dice que sí pero no la guarda
+      if (fallo === 'commit-tardio' || fallo === 'tardio-aun-no') {
+        st.tardia = { propia: true, id: String(st.siguienteId++), aula: d.Codigo_Aula, fecha, desde, hasta, detalle: d.reservar_ReservaDetalle };
+        return fallo === 'commit-tardio' ? { __http: 502 } : { PasswordOK: { Clave: 4242 }, avisoEstado: 'Reserva registrada. Aún no está confirmada por conserjería' };
+      }
+      st.reservas.push({ propia: true, id: String(st.siguienteId++), aula: d.Codigo_Aula, fecha, desde, hasta, detalle: d.reservar_ReservaDetalle });
+      if (fallo === 'commit-502') return { __http: 502 }; // la guarda, pero el proxy responde con error
+      if (fallo === 'commit-colgar') return { __colgar: true }; // la guarda y no responde nunca
+      if (fallo === 'commit-raro') return {}; // la guarda y responde algo sin sentido
+      return { PasswordOK: { Clave: 4242 }, sigue_disponible: true };
+    }
+    if (d.fichero === 'gestionpre.php' && !d.accion) {
+      const salida = listaReservas();
+      if (st.tardia) st.reservas.push(st.tardia); // la reserva «tardía» entra justo después de esta lectura
+      st.tardia = null;
+      return salida;
+    }
+    if (d.fichero === 'gestionpre.php' && d.accion === 'borrarDisponibilidad') {
+      if (st.anularRoto) return { __http: 500 };
+      if (d.contrasena !== contrasena) return { PasswordOK: { Clave: 0 } };
+      st.reservas = st.reservas.filter((r) => !(r.propia && r.id === String(d.AR_ID)));
+      return { PasswordOK: { Clave: 4242 } };
+    }
+    return {};
+  };
+
+  const listaReservas = () => {
+    if (st.listaCaida) return { __http: 500 };
+    if (st.listaRotaEn.has(++st.llamadasLista)) return { ReservasManualesFuturas: [{}] }; // sin «Usuarios»: respuesta no fiable
+    const mias = st.reservas.filter((r) => r.propia);
+    const usuarios = [{ NombreCompleto: 'GARCÍA LÓPEZ, LUCÍA' }];
+    if (!mias.length) return { Usuarios: usuarios, ReservasManualesFuturas: [{}] };
+    return {
+      Usuarios: usuarios,
+      ReservasManualesFuturas: mias.map((r) => ({
+        ID_Aulas_Reservas: Number(r.id),
+        Aula: r.aula,
+        Descripcion: AULAS.find((a) => a.codigo === r.aula)?.nombre || r.aula,
+        Fecha: st.formatoFecha === 'iso' ? r.fecha : st.formatoFecha === 'raro' ? `${+r.fecha.slice(8)} dic ${r.fecha.slice(0, 4)}` : aGuiones(r.fecha),
+        Hora_Inicio: `${r.desde}:00`,
+        Hora_Fin: `${r.hasta}:00`,
+        ReservaDetalle: r.detalle || 'Estudio',
+      })),
+    };
+  };
+
+  const servidor = createServer(async (req, res) => {
+    let cuerpo = '';
+    for await (const trozo of req) cuerpo += trozo;
+    const fichero = new URL(req.url, 'http://127.0.0.1').pathname.replace(/^\//, '');
+    let datos = {};
+    try {
+      datos = cuerpo ? JSON.parse(cuerpo) : {};
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
+    contar(datos.accion ? `${fichero}:${datos.accion}` : fichero);
+    const salida = responder({ ...datos, fichero });
+    if (salida?.__colgar) return; // no contesta: el cliente tiene que rendirse por tiempo
+    if (salida?.__http) {
+      res.writeHead(salida.__http, { 'Content-Type': 'text/html' }).end('<html>Bad gateway</html>');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=UTF-8' }); // como el PHP real
+    res.end(`\uFEFF${JSON.stringify(salida)}`);
+  });
+  await new Promise((ok) => servidor.listen(0, '127.0.0.1', ok));
+  const { port } = servidor.address();
+  const cerrar = () =>
+    new Promise((ok) => {
+      servidor.close(ok);
+      servidor.closeAllConnections();
+    });
+  return { st, base: `http://127.0.0.1:${port}/`, cerrar };
+}

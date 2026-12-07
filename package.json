@@ -1,0 +1,15 @@
+{
+  "name": "cabina-rcsmm",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reserva automática de cabinas de estudio del RCSMM (Aulario de CÓDEX) desde el móvil",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"pruebas/*.test.js\"",
+    "local": "node herramientas/servidor-local.js"
+  }
+}

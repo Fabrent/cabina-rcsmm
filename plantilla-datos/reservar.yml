@@ -1,0 +1,161 @@
+# Bot de reservas de cabinas del RCSMM.
+# Va en el repositorio PRIVADO de cada persona, con este nombre exacto:
+#   .github/workflows/reservar.yml
+# No hay que tocar nada si el repositorio público de la app es «<dueño de este repo>/cabina-rcsmm».
+# (Si se llama de otra forma, cambia la línea «repository:» del paso «Descargar el bot».
+#  A propósito no es una variable: el token de la app puede cambiar variables, y quien elige
+#  el código del bot podría leer la contraseña.)
+
+name: Reservar cabinas
+
+on:
+  # La app guarda cambios → el bot trabaja enseguida
+  push:
+    paths:
+      - 'datos/perfil.json'
+      - 'datos/solicitudes.json'
+  # Botón «Run workflow» en GitHub, por si acaso
+  workflow_dispatch:
+  # Una pasada posible por hora (hora UTC). La app decide en cuáles trabaja de verdad
+  # con la variable HORAS_BOT; las demás se saltan y no gastan minutos.
+  schedule:
+    - cron: '52 0 * * *'
+    - cron: '52 1 * * *'
+    - cron: '52 2 * * *'
+    - cron: '52 3 * * *'
+    - cron: '52 4 * * *'
+    - cron: '52 5 * * *'
+    - cron: '52 6 * * *'
+    - cron: '52 7 * * *'
+    - cron: '52 8 * * *'
+    - cron: '52 9 * * *'
+    - cron: '52 10 * * *'
+    - cron: '52 11 * * *'
+    - cron: '52 12 * * *'
+    - cron: '52 13 * * *'
+    - cron: '52 14 * * *'
+    - cron: '52 15 * * *'
+    - cron: '52 16 * * *'
+    - cron: '52 17 * * *'
+    - cron: '52 18 * * *'
+    - cron: '52 19 * * *'
+    - cron: '52 20 * * *'
+    - cron: '52 21 * * *'
+    - cron: '52 22 * * *'
+    - cron: '52 23 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  reservar:
+    if: github.event_name != 'schedule' || vars.HORAS_BOT == '' || vars.HORAS_BOT == '|todas|' || contains(vars.HORAS_BOT, format('|{0}|', github.event.schedule))
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: reservas
+      cancel-in-progress: false
+    steps:
+      - name: Comprobar que este repositorio es privado
+        id: privacidad
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          privado=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --max-time 20 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}" | jq -r .private) || privado=""
+          case "$privado" in
+            true) ;;
+            false) echo "::error::Este repositorio tiene que ser PRIVADO (guarda tus reservas). Cámbialo en Settings → General → Danger Zone."; exit 1 ;;
+            *) echo "::error::No pude comprobar con GitHub si el repositorio es privado (no respondió). Se reintentará en la próxima pasada."; exit 1 ;;
+          esac
+
+      - name: Descargar los datos
+        uses: actions/checkout@v5
+        with:
+          path: espacio
+          # La rama al día (no el commit que lanzó la ejecución): si esperó en cola, otra pasada pudo guardar después
+          ref: ${{ github.ref_name }}
+
+      - name: Descargar el bot (repositorio público de la app)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ format('{0}/cabina-rcsmm', github.repository_owner) }}
+          path: app
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Planificar
+        id: plan
+        env:
+          HORAS_BOT: ${{ vars.HORAS_BOT }} # para no esperar aperturas que tocan a otra pasada
+        run: |
+          # El perfil del commit que lanzó esta ejecución: la comprobación de cuenta que pide es la que cubren
+          # los secretos de abajo (se fijan después; lo guardado más tarde lo comprueba la ejecución que lance ese cambio).
+          # En un «Re-run» los secretos son los de ahora, no los de aquel commit: entonces vale el perfil descargado.
+          # Si no se puede leer ese commit, también (como un reservar.yml antiguo; nunca un perfil vacío).
+          inicio=()
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ]; then
+            for i in 1 2 3; do
+              git -C espacio cat-file -e "$GITHUB_SHA^{commit}" 2>/dev/null && break
+              timeout 20 git -C espacio fetch -q --depth=1 origin "$GITHUB_SHA" || sleep 2
+            done
+            if git -C espacio cat-file -e "$GITHUB_SHA^{commit}" 2>/dev/null; then
+              git -C espacio show "$GITHUB_SHA:datos/perfil.json" > "$RUNNER_TEMP/perfil-inicio.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/perfil-inicio.json"
+              inicio=(--perfil-inicio "$RUNNER_TEMP/perfil-inicio.json")
+            else
+              echo "::warning::No pude leer el commit que lanzó esta ejecución; uso el perfil descargado"
+            fi
+          fi
+          node app/bot/main.js planificar --datos espacio/datos "${inicio[@]}"
+
+      - name: Esperar a la apertura
+        if: steps.plan.outputs.espera != '0'
+        env:
+          ESPERA: ${{ steps.plan.outputs.espera }}
+        run: sleep "$ESPERA"
+
+      - name: Releer los datos (por si cambiaron mientras esperaba)
+        # Si GitHub falla justo ahora, se reserva con los datos de antes de esperar: la apertura no espera
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          for i in 1 2; do
+            timeout 15 git -C espacio pull -q --ff-only origin "$GITHUB_REF_NAME" && exit 0
+            sleep 2
+          done
+          echo "::warning::No pude releer los datos; sigo con los de antes de esperar"
+
+      - name: Reservar
+        id: reservar
+        env:
+          AULARIO_USUARIO: ${{ secrets.AULARIO_USUARIO }}
+          AULARIO_CONTRASENA: ${{ secrets.AULARIO_CONTRASENA }}
+          AULARIO_CENTRO: ${{ vars.AULARIO_CENTRO }}
+          HORAS_BOT: ${{ vars.HORAS_BOT }}
+          # Comprobación de cuenta que cubren los secretos de arriba (la del commit que lanzó la ejecución)
+          COMPROBAR_ANTES: ${{ steps.plan.outputs.comprobar }}
+        run: node app/bot/main.js reservar --datos espacio/datos
+
+      - name: Guardar el estado
+        if: always() && steps.reservar.outcome != 'skipped'
+        run: |
+          cd espacio
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add datos/estado.json
+          if git diff --cached --quiet; then echo "Sin cambios"; exit 0; fi
+          git commit -q -m "Estado del bot"
+          for i in 1 2 3 4; do
+            if timeout 30 git pull -q --rebase origin "$GITHUB_REF_NAME"; then
+              timeout 30 git push -q origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            else
+              git rebase --abort 2>/dev/null || true
+            fi
+            sleep $((i * 3))
+          done
+          exit 1
