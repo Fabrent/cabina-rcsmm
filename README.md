@@ -17,7 +17,7 @@ aunque tengas el móvil apagado.
 
 - **Repositorio público `cabina-rcsmm`** (este): la app y el código del bot. No contiene datos de nadie.
 - **Un repositorio privado por persona** (su «espacio»): lo que pide, el estado de sus reservas y, como *secreto* cifrado de GitHub, su usuario y contraseña del Aulario.
-- El bot mira las normas del Aulario (p. ej. «7 días de antelación»), se pone en marcha unos minutos antes de que se abra el plazo (en el RCSMM, a las 22:00 de la víspera, hora de Madrid: el lunes a las 22:00 se abre el martes de la semana siguiente), lo intenta durante un minuto y, si no lo consigue, repite a las 08:52, 14:52 y 20:52 por si alguien anula. Si a las 22:00 el Aulario aún no deja, lo prueba también a las 00:00.
+- El bot mira las normas del Aulario (p. ej. «7 días de antelación»), se pone en marcha unos minutos antes de que se abra el plazo (en el RCSMM, a las 22:00 de la víspera, hora de Madrid: el lunes a las 22:00 se abre el martes de la semana siguiente), lo intenta durante un minuto y, si no lo consigue, repite a las 08:52, 14:52 y 20:52 por si alguien anula. Si a las 22:00 el Aulario aún no deja, lo prueba también a las 00:00. Para que la apertura no dependa de que GitHub lance a tiempo su pasada programada, monta el [despertador](#5-despertador-para-las-2200-muy-recomendado) (paso 5).
 - Respeta el **máximo de reservas** del conservatorio (por día y en total): la app avisa al programar si lo pedido pasa del máximo, y lo que no quepa solo se consigue si se libera hueco.
 
 ---
@@ -85,6 +85,21 @@ Para tener la app en la pantalla de inicio:
 - **Android (Chrome)**: botón **Instalar** de la app, o menú ⋮ → *Añadir a pantalla de inicio*.
 - **iPhone (Safari)**: botón Compartir → **Añadir a pantalla de inicio**. La app instalada en iPhone no comparte datos con Safari: la primera vez que se abra desde el icono, hay que pegar otra vez el enlace de acceso (en *Ajustes → Compartir mi enlace de acceso* se puede copiar).
 
+### 5. Despertador para las 22:00 (muy recomendado)
+
+GitHub no garantiza sus tareas programadas: puede lanzarlas tarde o no lanzarlas (el 07-12-2026 no lanzó ninguna en todo el día y se perdió la apertura). Un despertador externo y gratuito le pide a GitHub que arranque el bot cada día unos minutos antes de las 22:00; esa petición GitHub la atiende al momento. El bot, arrancado así entre las 21:50 y las 22:00, espera solo hasta la apertura y reserva a las 22:00. Si la pasada programada de GitHub también arranca, la del despertador va detrás y no hace nada (no se reserva dos veces).
+
+1. Crea **otro** token (el de la app no sirve: no puede arrancar el bot). En <https://github.com/settings/personal-access-tokens/new>: *Token name* `Cabina despertador` · *Expiration* 1 año · *Only select repositories* → `cabina-datos-NOMBRE` · *Repository permissions* → **Actions: Read and write** (nada más). Si se escapa, solo deja arrancar o parar el bot: ni la contraseña ni las reservas.
+2. Crea una cuenta gratis en <https://cron-job.org> y una tarea (*cronjob*):
+   - **URL**: `https://api.github.com/repos/TU_USUARIO/cabina-datos-NOMBRE/actions/workflows/reservar.yml/dispatches`
+   - **Horario**: todos los días a las **21:53**; en *Advanced*, *Time zone* **Europe/Madrid**.
+   - *Advanced* → *Request method* **POST** · *Request body* `{"ref":"main"}`
+   - *Headers*: `Authorization` = `Bearer ` + el token · `Accept` = `application/vnd.github+json` · `X-GitHub-Api-Version` = `2022-11-28` · `Content-Type` = `application/json`
+   - **Guarda** la tarea (la prueba funciona aunque no esté guardada) y haz una prueba: tiene que salir **204**, y en la pestaña *Actions* del repositorio privado aparece una ejecución «workflow_dispatch».
+3. Repite el paso 2 con otra tarea igual a las **21:56**, por si la primera llamada falla.
+
+Cuando caduque el token, crea otro y cámbialo en las dos tareas.
+
 ---
 
 ## Uso diario
@@ -125,7 +140,7 @@ Las mejoras del original no llegan solas: en tu fork, *Sync fork* cuando quieras
 
 ## Coste
 
-Gratis con una cuenta GitHub Free: los repositorios privados incluyen **2.000 minutos de Actions al mes**, por cuenta (compartidos entre todos los repositorios privados de esa cuenta). Si se acaban, GitHub para las ejecuciones (sin método de pago) y ningún bot de esa cuenta reserva hasta el mes siguiente. Cada pasada del bot gasta ~1 minuto y la de la apertura unos 10 (espera desde las 21:52; si a las 22:00 aún no deja, otros ~10 a las 23:52). Con días pedidos a diario salen unos 300–450 minutos al mes por persona, así que alcanzan para unas 4 personas activas. Mientras haya reservas próximas, pasa 3 veces al día para comprobar que siguen ahí (~90 minutos al mes); también mientras quede por hacer una comprobación de la cuenta (p. ej. si la pasada que la hacía no pudo). Sin días pendientes casi no gasta, pero el bot no puede cambiar sus propias horas: hasta que se vuelve a abrir la app, sigue pasando unas 5 veces al día (~150 minutos al mes) sin hacer nada. Si se programan días antes de que el bot haya comprobado la cuenta, pasa cada hora (~720 minutos al mes) hasta que se vuelve a abrir la app. Con antelación en horas (no en días), la pasada de una apertura puede quedarse hasta ~50 minutos más, esperando a otras aperturas de esa misma hora; y si GitHub se salta la pasada programada de una apertura, la que lanza la app al guardar algo puede quedarse esperándola hasta ~1 hora. El consumo se ve en <https://github.com/settings/billing>. A partir de unas 4 personas, mejor que cada una tenga su espacio en su propia cuenta.
+Gratis con una cuenta GitHub Free: los repositorios privados incluyen **2.000 minutos de Actions al mes**, por cuenta (compartidos entre todos los repositorios privados de esa cuenta). Si se acaban, GitHub para las ejecuciones (sin método de pago) y ningún bot de esa cuenta reserva hasta el mes siguiente. Cada pasada del bot gasta ~1 minuto y la de la apertura unos 10 (espera desde las 21:52; si a las 22:00 aún no deja, otros ~10 a las 23:52). Con días pedidos a diario salen unos 300–450 minutos al mes por persona, así que alcanzan para unas 4 personas activas. Mientras haya reservas próximas, pasa 3 veces al día para comprobar que siguen ahí (~90 minutos al mes); también mientras quede por hacer una comprobación de la cuenta (p. ej. si la pasada que la hacía no pudo). Sin días pendientes casi no gasta, pero el bot no puede cambiar sus propias horas: hasta que se vuelve a abrir la app, sigue pasando unas 5 veces al día (~150 minutos al mes) sin hacer nada. Si se programan días antes de que el bot haya comprobado la cuenta, pasa cada hora (~720 minutos al mes) hasta que se vuelve a abrir la app. Con antelación en horas (no en días), la pasada de una apertura puede quedarse hasta ~50 minutos más, esperando a otras aperturas de esa misma hora; y si GitHub se salta la pasada programada de una apertura, la que lanza la app al guardar algo puede quedarse esperándola hasta ~1 hora. El despertador (paso 5) añade 1–2 minutos al día. El consumo se ve en <https://github.com/settings/billing>. A partir de unas 4 personas, mejor que cada una tenga su espacio en su propia cuenta.
 
 ## Problemas frecuentes
 
@@ -145,6 +160,7 @@ Gratis con una cuenta GitHub Free: los repositorios privados incluyen **2.000 mi
 | «Anulación pendiente» | El Aulario no confirmó la anulación; el bot la reintenta en cada pasada. Si corre prisa, anúlala también en la app oficial. |
 | «El acceso ya no vale» | El token caducó o se borró: crea otro (paso 3) y conecta de nuevo. |
 | El bot no hace nada | En el repositorio privado, pestaña **Actions**: mira la última ejecución de «Reservar cabinas». Si no hay ninguna, revisa que el archivo esté en `.github/workflows/reservar.yml`. |
+| A las 22:00 no hizo nada | Mira en cron-job.org el historial de las tareas del despertador (paso 5): tiene que salir 204 a las 21:53 y 21:56. Un 401 es el token caducado o borrado; un 403, que le falta *Actions: Read and write*; un 404, la URL. Sin despertador, el bot depende de que GitHub lance a tiempo su pasada programada. |
 
 **Limitación de horario**: GitHub no garantiza la hora exacta de las tareas programadas; en momentos de mucha carga puede arrancarlas con algunos minutos de retraso. El bot arranca a las :52 y espera hasta la apertura, pero si GitHub lo lanza tarde, lo intenta en cuanto arranca.
 
