@@ -17,7 +17,7 @@ aunque tengas el móvil apagado.
 
 - **Repositorio público `cabina-rcsmm`** (este): la app y el código del bot. No contiene datos de nadie.
 - **Un repositorio privado por persona** (su «espacio»): lo que pide, el estado de sus reservas y, como *secreto* cifrado de GitHub, su usuario y contraseña del Aulario.
-- El bot mira las normas del Aulario (p. ej. «7 días de antelación»), se pone en marcha unos minutos antes de que se abra el plazo (en el RCSMM, a las 22:00 de la víspera, hora de Madrid: el lunes a las 22:00 se abre el martes de la semana siguiente), lo intenta durante un minuto y, si no lo consigue, repite a las 08:52, 14:52 y 20:52 por si alguien anula. Si a las 22:00 el Aulario aún no deja, lo prueba también a las 00:00. Para que la apertura no dependa de que GitHub lance a tiempo su pasada programada, monta el [despertador](#5-despertador-para-las-2200-muy-recomendado) (paso 5).
+- El bot mira las normas del Aulario (p. ej. «7 días de antelación»), se pone en marcha unos minutos antes de que se abra el plazo (en el RCSMM, a las 22:00 de la víspera, hora de Madrid: el lunes a las 22:00 se abre el martes de la semana siguiente), lo intenta cada pocos segundos durante un minuto y, si no lo consigue, repite a las 08:52, 14:52 y 20:52 por si alguien anula. Si a las 22:00 el Aulario aún no deja (o no enseña cabinas), sigue mirando cada 30 s hasta las 22:10, y si tampoco, lo prueba a las 00:00. Para que la apertura no dependa de que GitHub lance a tiempo su pasada programada, monta el [despertador](#5-despertador-para-las-2200-muy-recomendado) (paso 5).
 - Respeta el **máximo de reservas** del conservatorio (por día y en total): la app avisa al programar si lo pedido pasa del máximo, y lo que no quepa solo se consigue si se libera hueco.
 
 ---
@@ -96,9 +96,9 @@ GitHub no garantiza sus tareas programadas: puede lanzarlas tarde o no lanzarlas
    - *Advanced* → *Request method* **POST** · *Request body* `{"ref":"main"}`
    - *Headers*: `Authorization` = `Bearer ` + el token · `Accept` = `application/vnd.github+json` · `X-GitHub-Api-Version` = `2022-11-28` · `Content-Type` = `application/json`
    - **Guarda** la tarea (la prueba funciona aunque no esté guardada) y haz una prueba: tiene que salir **204**, y en la pestaña *Actions* del repositorio privado aparece una ejecución «workflow_dispatch».
-3. Repite el paso 2 con otra tarea igual a las **21:56**, por si la primera llamada falla.
-4. En el repositorio privado, abre `datos/perfil.json`, pulsa el lápiz y, justo debajo de la primera línea (`{`), añade esta línea **con su coma al final** (las mismas horas que las dos tareas):
-   `"despertador": ["21:53", "21:56"],`
+3. Repite el paso 2 con otra tarea igual a las **21:56**, por si la primera llamada falla. Opcional: otra a las **23:53**, para que el intento de las 00:00 (si a las 22:00 aún no dejaba) tampoco dependa de GitHub.
+4. En el repositorio privado, abre `datos/perfil.json`, pulsa el lápiz y, justo debajo de la primera línea (`{`), añade esta línea **con su coma al final** (las mismas horas que tus tareas):
+   `"despertador": ["21:53", "21:56"],` (con la de las 23:53: `["21:53", "21:56", "23:53"]`)
    Guarda con *Commit changes*. Si el archivo aún no existe (no se ha pulsado «Guardar y comprobar» en la app), créalo con `{ "despertador": ["21:53", "21:56"] }`. Así la app enseña esas horas como la próxima pasada del bot. Ojo: si el archivo queda mal escrito, el bot no lo puede leer y trabaja como si no hubiera perfil (por ejemplo, reserva aunque esté en pausa). Si cambias las horas en cron-job.org, cámbialas también aquí.
 
 Cuando caduque el token, crea otro y cámbialo en las dos tareas.

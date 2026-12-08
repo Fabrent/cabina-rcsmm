@@ -19,6 +19,12 @@ export const ARCHIVOS = { perfil: 'perfil.json', solicitudes: 'solicitudes.json'
 const VENTANA_RAFAGA_MS = 60_000; // tras la apertura sigue intentándolo 1 minuto
 const PAUSA_RAFAGA_MS = 4_000;
 const PAUSA_PRORROGA_MS = 12_000; // tras el primer minuto, si el Aulario no contesta, vueltas más espaciadas
+// Si a su hora el Aulario aún no deja (su reloj puede ir unos minutos tarde), tras el primer minuto se sigue mirando
+// cada 30 s hasta 10 min después. Cuenta como «aún no» el aviso de plazo, una lista vacía y un aviso que no se conoce
+const PRORROGA_FUERA_PLAZO_MS = 10 * 60_000;
+const PAUSA_FUERA_PLAZO_MS = 30_000;
+const MOTIVOS_SIN_ABRIR = new Set(['fuera_de_plazo', 'sin_resultados', 'aviso']);
+const RED_LISTA_PRORROGA = { intentos: 1, timeoutMs: 8_000 }; // la lista antes de cada vuelta de la prórroga: sin colgarse
 const ESPERA_INTERNA_MAX_MS = 150_000; // el bot solo espera por sí mismo aperturas muy cercanas
 const ANTELACION_ARRANQUE_S = 45; // el paso "sleep" despierta al bot 45 s antes de la apertura
 const ESPERA_MAX_NO_PROGRAMADA_MIN = 10; // si la app guarda algo justo antes de una apertura, esa pasada hace de francotirador
@@ -1060,6 +1066,7 @@ async function rafaga(ctx, lista, hasta) {
   const inicio = ctx.ahora().getTime();
   // Si el Aulario va tan saturado que aún no ha contestado nada, se sigue unos minutos más
   const sinRespuesta = new Set(lista.map((s) => s.id));
+  const cerrados = new Set(); // días que en esta ráfaga el Aulario aún «no dejaba» (siguen en la prórroga aunque fallen)
   while (quedan.length && !ctx.contrasenaMal && ctx.intentos < tope) {
     const siguen = [];
     for (const s of quedan) {
@@ -1073,9 +1080,22 @@ async function rafaga(ctx, lista, hasta) {
     }
     quedan = siguen;
     const t = ctx.ahora().getTime();
-    const limite = quedan.some((s) => sinRespuesta.has(s.id)) ? Math.max(hasta.getTime(), inicio + RECIEN_ABIERTA_MS) : hasta.getTime();
+    const prorrogaRed = quedan.some((s) => sinRespuesta.has(s.id)) ? inicio + RECIEN_ABIERTA_MS : 0;
+    for (const s of quedan) if (MOTIVOS_SIN_ABRIR.has(ctx.estado.solicitudes[s.id]?.motivo)) cerrados.add(s.id);
+    const sinAbrir = quedan.filter((s) => cerrados.has(s.id));
+    const prorrogaPlazo = sinAbrir.length ? inicio + PRORROGA_FUERA_PLAZO_MS : 0;
+    const limite = Math.max(hasta.getTime(), prorrogaRed, prorrogaPlazo);
     if (!quedan.length || t >= limite || t >= ctx.fin) break;
-    await ctx.dormir(t >= hasta.getTime() ? PAUSA_PRORROGA_MS : PAUSA_RAFAGA_MS);
+    let pausa = PAUSA_RAFAGA_MS;
+    if (t >= hasta.getTime() && t < prorrogaRed) pausa = PAUSA_PRORROGA_MS;
+    else if (t >= hasta.getTime()) {
+      // Pasado el minuto solo siguen los días que aún «no deja»
+      quedan = sinAbrir;
+      pausa = PAUSA_FUERA_PLAZO_MS;
+    }
+    await ctx.dormir(pausa);
+    // Entretanto pudo reservarse a mano: en la prórroga se decide con una lista de ahora (si falla, con la que había)
+    if (pausa === PAUSA_FUERA_PLAZO_MS) await refrescarSeguro(ctx, RED_LISTA_PRORROGA);
   }
 }
 

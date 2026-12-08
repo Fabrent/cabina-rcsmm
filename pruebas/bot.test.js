@@ -196,7 +196,7 @@ describe('apertura del plazo', () => {
     assert.ok(s.conseguida < '2026-12-09T22:54:00.000Z', s.conseguida);
   });
 
-  test('si el Aulario aún no deja ni a las 00:00, insiste un minuto y deja el siguiente intento para la noche siguiente a las 22:00', async () => {
+  test('si el Aulario aún no deja ni a las 00:00, insiste 10 minutos (cada 30 s tras el primero) y deja el siguiente intento para la noche siguiente a las 22:00', async () => {
     const e = await escenario({
       inicio: '2026-12-09T22:59:00Z',
       solicitudes: [sol({ fecha: '2026-12-17', cabinas: [{ codigo: '101' }] })],
@@ -208,9 +208,45 @@ describe('apertura del plazo', () => {
     assert.equal(s.motivo, 'fuera_de_plazo');
     assert.equal(s.proximo, '2026-12-10T21:00:00.000Z');
     assert.ok(s.vistaCerrada && !s.vistaAbierta);
-    const n = e.aul.st.busquedas.filter((b) => b.fecha === '2026-12-17').length;
-    assert.ok(n >= 10 && n <= 20, `búsquedas en la ráfaga: ${n}`);
+    const busq = e.aul.st.busquedas.filter((b) => b.fecha === '2026-12-17').map((b) => b.cuando);
+    const primerMinuto = busq.filter((c) => c < '2026-12-09T23:01:00.000Z').length;
+    assert.ok(primerMinuto >= 10 && primerMinuto <= 20, `búsquedas en el primer minuto: ${primerMinuto}`);
+    const despues = busq.filter((c) => c >= '2026-12-09T23:01:00.000Z');
+    assert.ok(despues.length >= 15 && despues.length <= 20, `búsquedas del minuto 1 al 10: ${despues.length}`);
+    assert.ok(despues.every((c) => c < '2026-12-09T23:10:30.000Z'), JSON.stringify(despues));
+    for (let i = 1; i < despues.length; i++) assert.ok(Date.parse(despues[i]) - Date.parse(despues[i - 1]) >= 29_000, JSON.stringify(despues));
     assert.equal(mias(e.aul).length, 0);
+  });
+
+  test('RCSMM: si a las 22:00 aún no deja y abre a las 22:04, la misma pasada lo sigue mirando y lo reserva', async () => {
+    const e = await escenario({ inicio: '2026-12-09T20:59:15Z', solicitudes: [sol({ fecha: '2026-12-17' })], estado: previo, falso: { adelantoMin: 116 } });
+    const s = (await e.correr({ evento: 'workflow_dispatch' })).solicitudes.aaa111;
+    assert.equal(s.estado, 'reservada', JSON.stringify(s));
+    assert.ok(s.conseguida >= '2026-12-09T21:04:00.000Z' && s.conseguida < '2026-12-09T21:05:00.000Z', s.conseguida);
+    assert.ok(s.vistaCerrada < '2026-12-09T21:04:00.000Z' && s.vistaAbierta >= '2026-12-09T21:04:00.000Z', JSON.stringify(s));
+    assert.equal(mias(e.aul).length, 1);
+  });
+
+  for (const [nombre, avisoNoAbierto] of [['una lista vacía sin aviso', ''], ['un aviso que no se conoce', 'Operación no disponible en este momento']]) {
+    test(`RCSMM: si antes de abrir el Aulario contesta con ${nombre} y abre a las 22:04, la misma pasada lo reserva`, async () => {
+      const e = await escenario({ inicio: '2026-12-09T20:59:15Z', solicitudes: [sol({ fecha: '2026-12-17' })], estado: previo, falso: { adelantoMin: 116, avisoNoAbierto } });
+      const s = (await e.correr({ evento: 'workflow_dispatch' })).solicitudes.aaa111;
+      assert.equal(s.estado, 'reservada', JSON.stringify(s));
+      assert.ok(s.conseguida >= '2026-12-09T21:04:00.000Z' && s.conseguida < '2026-12-09T21:05:00.000Z', s.conseguida);
+      assert.equal(mias(e.aul).length, 1);
+    });
+  }
+
+  test('RCSMM: dos días que aún no dejan a las 22:00 y abren a las 22:03: los dos se reservan en la misma pasada', async () => {
+    const sols = [sol({ fecha: '2026-12-17' }), sol({ id: 'bbb222', fecha: '2026-12-17', desde: '18:00', hasta: '19:00' })];
+    const e = await escenario({ inicio: '2026-12-09T20:59:15Z', solicitudes: sols, estado: previo, falso: { adelantoMin: 117 } });
+    const est = await e.correr({ evento: 'workflow_dispatch' });
+    for (const id of ['aaa111', 'bbb222']) {
+      const s = est.solicitudes[id];
+      assert.equal(s.estado, 'reservada', JSON.stringify(s));
+      assert.ok(s.conseguida >= '2026-12-09T21:03:00.000Z' && s.conseguida < '2026-12-09T21:04:30.000Z', s.conseguida);
+    }
+    assert.equal(mias(e.aul).length, 2);
   });
 
   test('apertura lejana: no entra en el Aulario y deja la hora prevista', async () => {
