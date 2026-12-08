@@ -16,6 +16,7 @@ const RUTAS = {
 };
 const SONDEO_MS = 6000;
 const SONDEO_MAX_MS = 4 * 60000;
+const APERTURA_EN_CURSO_MS = 5 * 60000; // tras una apertura, lo que tarda la pasada que la atiende en guardar su estado
 const HORARIO_CENTRO = 'Horario del centro (web del RCSMM): lunes a viernes 9:00–21:30 · sábados y domingos 10:00–20:00.';
 const MAX_CABINAS = 3;
 
@@ -432,7 +433,7 @@ function barraBot() {
       clase = 'aviso';
       texto += ` · ${u.aviso}`;
     }
-    const prox = P.proximaPasada(st.horasBot, t);
+    const prox = P.proximaPasada(st.horasBot, t, st.perfil?.despertador);
     if (prox && pendientes().length) texto += ` · próxima: ${P.cuandoBonito(prox, t)}`;
   }
   return h('div', { class: `bot ${clase}` }, h('span', { class: 'punto', 'aria-hidden': 'true' }), h('span', {}, texto));
@@ -639,6 +640,9 @@ async function abrir(id, { conservarAviso = null } = {}) {
 }
 
 async function recargar(cx = st.cx) {
+  // Las ejecuciones, antes que el estado: así nunca se ve una pasada ya acabada con el estado de antes de que lo guardara
+  const ejec = await cx.ejecuciones().catch(() => null);
+  if (cx !== st.cx) return;
   const [p, s, e] = await Promise.all([cx.leer(RUTAS.perfil), cx.leer(RUTAS.solicitudes), cx.leer(RUTAS.estado)]);
   if (cx !== st.cx) return;
   st.perfilBruto = p.datos && typeof p.datos === 'object' ? p.datos : {};
@@ -650,8 +654,6 @@ async function recargar(cx = st.cx) {
     if (cx !== st.cx) return;
     anotarSecretos(secretos);
   }
-  const ejec = await cx.ejecuciones().catch(() => null);
-  if (cx !== st.cx) return;
   st.ejec = ejec;
   resolverEsperaCuenta(st.estado); // p. ej. al volver a la app, la respuesta del bot a «Guardar y comprobar»
   aplicarPreferencias();
@@ -744,6 +746,9 @@ function sondear({ hasta = null, alTerminar = null, cuenta = false } = {}) {
   const tick = async () => {
     if (cx !== st.cx) return;
     try {
+      // Las ejecuciones, antes que el estado (como en recargar)
+      const ejec = await cx.ejecuciones().catch(() => st.ejec);
+      if (cx !== st.cx) return;
       const { datos } = await cx.leer(RUTAS.estado);
       if (cx !== st.cx) return;
       if (datos && typeof datos === 'object') {
@@ -751,8 +756,6 @@ function sondear({ hasta = null, alTerminar = null, cuenta = false } = {}) {
         resolverEsperaCuenta(datos);
         aplicarPreferencias(); // p. ej. la lista de cabinas o las normas acaban de llegar
       }
-      const ejec = await cx.ejecuciones().catch(() => st.ejec);
-      if (cx !== st.cx) return;
       st.ejec = ejec;
       resolverEsperaCuenta(st.estado); // p. ej. la ejecución de GitHub falló antes de llegar a comprobarla
     } catch {
@@ -1623,10 +1626,37 @@ function textoCabinas(s) {
   return s.alternativa === 'no' ? nombres : `${nombres} (o ${s.alternativa === 'cualquiera' ? 'cualquiera' : 'parecida'})`;
 }
 
+/** Comienzo (Date) de un tramo 'AAAA-MM-DD' + 'HH:MM' de Madrid, o null si no es válido. */
+function inicioDeTramo(fecha, desde) {
+  return P.esFecha(fecha) && P.esHora(desde) ? P.instanteMadrid(fecha, desde) : null;
+}
+
+/** Antes de una apertura `cuando`: el despertador ya tenía que haber arrancado la pasada que la atiende y no hay ninguna
+ *  en marcha ni otra por llegar antes (90 s: lo que tarda en salir la suya). null si no es el caso. */
+function sinArrancar(cuando, t) {
+  const d = st.perfil?.despertador;
+  if (!st.ejec || enCurso() || st.sondeo || !d?.length) return null;
+  const desp = P.proximaPasada('', new Date(cuando.getTime() - 10 * 60e3), d);
+  if (!(desp < cuando)) return null;
+  const desde = new Date(t - 90e3);
+  // El despertador suena aunque HORAS_BOT sea |ninguna| (solo filtra las programadas)
+  if (P.proximaPasada('', desde, d) < cuando || P.proximaAntesDe(cuando, st.horasBot, desde)) return null;
+  const extra = comprobandoCuenta()
+    ? 'Ya hay una comprobación pedida que el bot aún no ha empezado: resérvalo en la app oficial del Aulario.'
+    : 'Pulsa «Comprobar ahora» en Ajustes (lo arranca y espera a la apertura) o resérvalo en la app oficial del Aulario.';
+  return { clase: 'mal', ico: 'alerta', texto: `Se abre ${P.cuandoBonito(cuando, t)} y el bot no ha arrancado`, extra };
+}
+
 function describir(s, e) {
   const t = ahora();
-  const proxPasada = P.proximaPasada(st.horasBot, t);
+  // En pausa o con la contraseña rechazada el bot no reserva: ningún «nuevo intento». Tampoco uno que llegue con la
+  // franja ya empezada
+  const parado = !!st.perfil?.pausado || cuentaRechazada();
+  const inicio = inicioDeTramo(s.fecha, s.desde);
+  const proxPasada = parado ? null : P.proximaAntesDe(inicio, st.horasBot, t, st.perfil?.despertador);
   const repesca = proxPasada ? ` · nuevo intento ${P.cuandoBonito(proxPasada, t)}` : '';
+  // …y antes de la apertura tampoco «estará atento»: el bot sale «pausado» o «credenciales_incorrectas» sin entrar
+  const quieto = !parado ? null : st.perfil?.pausado ? { ico: 'pausa', txt: 'el bot está en pausa' } : { ico: 'alerta', txt: 'con la contraseña rechazada el bot no lo intentará' };
   switch (e.estado) {
     case 'reservada':
       return { clase: 'ok', ico: 'check', texto: 'Reservada' };
@@ -1635,8 +1665,48 @@ function describir(s, e) {
       return { clase: '', ico: 'reloj', texto: e.motivo === 'confirmar' ? 'El Aulario dijo que sí: comprobando que sale en tu lista' : 'Comprobando si la reserva entró', extra: e.mensaje };
     case 'esperando': {
       const cuando = e.proximo ? new Date(e.proximo) : null;
-      if (e.motivo === 'fuera_de_plazo') return { clase: '', ico: 'reloj', texto: `El Aulario aún no deja reservarlo${cuando ? ` · lo intento ${P.cuandoBonito(cuando, t)}` : repesca}`, extra: e.mensaje };
-      return { clase: '', ico: 'diana', texto: cuando ? `Se abre ${P.cuandoBonito(cuando, t)} · el bot estará atento` : `Esperando a que se abra${repesca}` };
+      const yaPaso = !!cuando && cuando <= t;
+      if (e.motivo === 'fuera_de_plazo') return { clase: '', ico: 'reloj', texto: `El Aulario aún no deja reservarlo${cuando && !yaPaso && !parado ? ` · lo intento ${P.cuandoBonito(cuando, t)}` : repesca}`, extra: e.mensaje };
+      // La apertura ya pasó y ninguna pasada la ha atendido (GitHub no garantiza arrancar el bot a su hora). Que no
+      // diga «estará atento»
+      if (yaPaso) {
+        const cuandoTxt = P.cuandoBonito(cuando, t);
+        const hace = t - cuando;
+        // Como el bot: en pausa, o con la contraseña rechazada y nada nuevo que comprobar, ninguna pasada lo intenta
+        if (st.perfil?.pausado) return { clase: '', ico: 'pausa', texto: `Se abrió ${cuandoTxt} con el bot en pausa`, extra: 'Reanúdalo en Ajustes o resérvalo en la app oficial del Aulario.' };
+        if (cuentaRechazada()) return { clase: 'mal', ico: 'alerta', texto: `Se abrió ${cuandoTxt}, pero el Aulario rechaza tu contraseña`, extra: 'Cámbiala en Ajustes o resérvalo en la app oficial del Aulario.' };
+        // Una pasada en marcha la está atendiendo. Sin poder leer las ejecuciones (token sin Actions), los primeros
+        // minutos se le da tiempo a la que la atiende para guardar lo que ha hecho
+        if (enCurso() || st.sondeo || (!st.ejec && hace < APERTURA_EN_CURSO_MS)) {
+          return { clase: '', ico: 'reloj', texto: hace < 15 * 60000 ? 'Se acaba de abrir: el bot lo está intentando…' : 'El bot lo está intentando…' };
+        }
+        const otraVez = `Si lo necesitas, resérvalo en la app oficial del Aulario${repesca ? ': el bot lo seguirá intentando' : ''}.`;
+        // La pasada que arrancó para la apertura (la del despertador espera desde las 21:53) llegó, pero acabó en error
+        // Un error de una pasada posterior (p. ej. una push a las 22:12) no es de la apertura si las ejecuciones de GitHub
+        // llegan hasta antes de ella y ninguna arrancó a esa hora; si no llegan tan atrás, no se sabe
+        const u = st.estado?.ultimaEjecucion;
+        const desdeAp = cuando.getTime() - 10 * 60000;
+        const hastaAp = cuando.getTime() + 5 * 60000;
+        const arranque = (r) => Date.parse(r.run_started_at || r.created_at);
+        const noLlego =
+          Date.parse(u?.inicio) > hastaAp &&
+          !!st.ejec?.some((r) => arranque(r) < desdeAp) &&
+          !st.ejec.some((r) => r.conclusion !== 'skipped' && r.conclusion !== 'cancelled' && arranque(r) >= desdeAp && arranque(r) <= hastaAp);
+        if (u?.resultado === 'error' && Date.parse(u.inicio) >= desdeAp && !noLlego) {
+          const error = String(u.error || '').trim().replace(/[.\s]+$/, '');
+          return { clase: 'mal', ico: 'alerta', texto: `No se pudo intentar en la apertura (${cuandoTxt})${repesca}`, extra: `${error ? `${error}. ` : ''}${otraVez}` };
+        }
+        // Sin poder ver las ejecuciones (token sin «Actions», o no se pudieron leer) el estado puede ser el de antes de la
+        // pasada que la atendió: no se sabe si llegó
+        if (!st.ejec) return { clase: '', ico: 'reloj', texto: `Se abrió ${cuandoTxt}: la app no puede ver si el bot lo consiguió`, extra: 'Vuelve a abrir la app en un rato para ver el resultado.' };
+        return { clase: 'mal', ico: 'alerta', texto: `El bot no llegó a la apertura (${cuandoTxt})${repesca}`, extra: otraVez };
+      }
+      // Aún no se ha abierto, pero el despertador ya tenía que haber arrancado la pasada que la atiende y no hay ninguna
+      // en marcha ni otra por llegar antes (90 s: lo que tarda en salir la suya). En pausa o con la contraseña rechazada,
+      // no: «Comprobar ahora» no lo arreglaría
+      const sin = cuando && !parado ? sinArrancar(cuando, t) : null;
+      if (sin) return sin;
+      return { clase: '', ico: cuando ? quieto?.ico || 'diana' : 'diana', texto: cuando ? `Se abre ${P.cuandoBonito(cuando, t)} · ${quieto?.txt || 'el bot estará atento'}` : `Esperando a que se abra${repesca}` };
     }
     case 'sin_hueco':
       if (e.motivo === 'solape') return { clase: 'mal', ico: 'alerta', texto: 'Se cruza con otra reserva tuya', extra: e.mensaje };
@@ -1657,22 +1727,26 @@ function describir(s, e) {
       return { clase: 'mal', ico: 'alerta', texto: 'No permitido', extra: e.mensaje };
     default: {
       const ap = P.aperturaDe(s, st.estado?.reglas || null, st.perfil?.apertura).cuando;
-      if (ap && ap > t) return { clase: '', ico: 'diana', texto: `Se abre ${P.cuandoBonito(ap, t)} · el bot estará atento` };
+      if (ap && ap > t) return (!quieto && sinArrancar(ap, t)) || { clase: '', ico: quieto?.ico || 'diana', texto: `Se abre ${P.cuandoBonito(ap, t)} · ${quieto?.txt || 'el bot estará atento'}` };
+      if (quieto) return { clase: '', ico: quieto.ico, texto: `Pendiente: ${quieto.txt}` };
       return { clase: '', ico: 'reloj', texto: st.sondeo || enCurso() ? 'El bot lo está mirando…' : 'Pendiente: el bot lo mirará en breve' };
     }
   }
 }
 
 /** Una anulación pedida: «Anulando…» los primeros minutos; si tarda más, cuándo lo vuelve a intentar el bot. */
-function textoAnulando(id) {
+function textoAnulando(id, inicio = null) {
   const t = ahora();
   const a = (st.doc?.anular || []).find((x) => x.id === String(id));
   const pedida = Date.parse(a?.pedida);
   // Una pasada que empezó después de pedirla ya la está haciendo; una de antes no la conoce
   const lanzada = st.ejec?.some((r) => r.status === 'in_progress' && Date.parse(r.run_started_at || r.created_at) >= pedida);
+  // Con la contraseña rechazada (y ninguna nueva por comprobar) el bot no entra en el Aulario: tampoco anula
+  if (cuentaRechazada()) return 'Anulación pendiente: con la contraseña rechazada el bot no puede hacerla (cámbiala en Ajustes o anúlala en la app oficial)';
   if (!(t - pedida > 5 * 60e3) || lanzada || st.sondeo) return 'Anulando… (el bot lo hace en un minuto)';
   if (enCurso()) return 'Anulación pedida: el bot la hará en cuanto pueda (como tarde, al acabar la pasada en curso)';
-  const prox = P.proximaPasada(st.horasBot, t);
+  // (en pausa sí anula) Un intento con la franja empezada no sirve
+  const prox = P.proximaAntesDe(inicio, st.horasBot, t, st.perfil?.despertador);
   return `Anulación pendiente: no se pudo hacer aún${prox ? ` · nuevo intento ${P.cuandoBonito(prox, t)}` : ''}`;
 }
 
@@ -1680,7 +1754,7 @@ function tarjetaSolicitud(s) {
   const e = estadoDe(s);
   const reservada = e.estado === 'reservada';
   const anulando = reservada && e.reservaId && (st.doc?.anular || []).some((a) => a.id === String(e.reservaId));
-  const d = anulando ? { clase: 'ok', ico: 'reloj', texto: textoAnulando(e.reservaId) } : describir(s, e);
+  const d = anulando ? { clase: 'ok', ico: 'reloj', texto: textoAnulando(e.reservaId, inicioDeTramo(s.fecha, e.reserva?.desde || s.desde)) } : describir(s, e);
   const [, mm, dd] = s.fecha.split('-').map(Number);
   const desde = reservada && e.reserva?.desde ? e.reserva.desde : s.desde;
   const hasta = reservada && e.reserva?.hasta ? e.reserva.hasta : s.hasta;
@@ -1724,7 +1798,9 @@ async function anularReserva(reservaId, aula, s = null) {
   // El día se queda en la lista («Anulando…»); el bot lo marca como anulado cuando el Aulario lo confirma
   const id = String(reservaId);
   const ok = await guardarDoc((o) => ({ ...o, anular: [...o.anular.filter((a) => a.id !== id), { id, pedida: new Date().toISOString() }] }), 'App: anular reserva');
-  if (ok) toast('Anulación pedida. El bot la hace en un minuto.');
+  if (!ok) return;
+  if (cuentaRechazada()) toast('Anulación pedida, pero con la contraseña rechazada el bot no puede hacerla: cámbiala en Ajustes o anúlala en la app oficial.', 'aviso', 7000);
+  else toast('Anulación pedida. El bot la hace en un minuto.');
 }
 
 function vistaDias() {
@@ -1772,7 +1848,7 @@ function vistaDias() {
               'div',
               { class: 'cuerpo' },
               h('div', { class: 'linea1' }, h('strong', {}, `${r.desde}–${r.hasta}`), ' · ', r.aula || 'cabina'),
-              h('div', { class: 'linea2' }, anulando.has(r.id) ? textoAnulando(r.id) : enlaceExterno('Añadir a mi calendario', urlCalendario(r))),
+              h('div', { class: 'linea2' }, anulando.has(r.id) ? textoAnulando(r.id, inicioDeTramo(r.fecha, r.desde)) : enlaceExterno('Añadir a mi calendario', urlCalendario(r))),
             ),
             h('div', { class: 'acciones' }, anulando.has(r.id) ? null : boton('Anular', () => anularReserva(r.id, r.aula), { mini: true, peligro: true, deshabilitado: ocupado(), etiqueta: `Anular ${r.aula} el ${P.fechaCorta(r.fecha)} ${r.desde}` })),
           ),
@@ -2141,10 +2217,11 @@ async function arrancar() {
       const antes = firma(st.ejec);
       const ejec = await cx.ejecuciones().catch(() => null);
       if (ejec && cx === st.cx && !st.sondeo) {
-        st.ejec = ejec;
         // Todo de nuevo (días, perfil y estado): con lo de este móvil solo, podría quitarle al bot horas que
-        // necesitan días puestos desde otro
-        if (firma(ejec) !== antes && !ocupado()) await recargar(cx).catch(() => {});
+        // necesitan días puestos desde otro. Las ejecuciones nuevas solo se dan por vistas si se pudo releer todo
+        // (recargar las pone al final): si no, el estado sería el de antes con la pasada ya acabada
+        if (firma(ejec) === antes) st.ejec = ejec;
+        else if (!ocupado()) await recargar(cx).catch(() => {});
       }
     }
     pintar(false, { soloSiCambia: true });

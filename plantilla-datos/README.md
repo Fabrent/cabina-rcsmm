@@ -9,7 +9,7 @@ Cada persona tiene un repositorio **privado** (p. ej. `cabina-datos-lucia`) con 
 Lo demás lo crean solos la app y el bot:
 
 ```
-datos/perfil.json        ← la app: nombre, pausa, avisos, ajuste de apertura
+datos/perfil.json        ← la app: nombre, pausa, avisos, ajuste de apertura · a mano: horas del despertador (README, paso 5)
 datos/solicitudes.json   ← la app: días pedidos y reservas que anular
 datos/estado.json        ← el bot: resultado de cada pasada, normas y lista de cabinas
 ```

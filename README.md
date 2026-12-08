@@ -97,6 +97,9 @@ GitHub no garantiza sus tareas programadas: puede lanzarlas tarde o no lanzarlas
    - *Headers*: `Authorization` = `Bearer ` + el token · `Accept` = `application/vnd.github+json` · `X-GitHub-Api-Version` = `2022-11-28` · `Content-Type` = `application/json`
    - **Guarda** la tarea (la prueba funciona aunque no esté guardada) y haz una prueba: tiene que salir **204**, y en la pestaña *Actions* del repositorio privado aparece una ejecución «workflow_dispatch».
 3. Repite el paso 2 con otra tarea igual a las **21:56**, por si la primera llamada falla.
+4. En el repositorio privado, abre `datos/perfil.json`, pulsa el lápiz y, justo debajo de la primera línea (`{`), añade esta línea **con su coma al final** (las mismas horas que las dos tareas):
+   `"despertador": ["21:53", "21:56"],`
+   Guarda con *Commit changes*. Si el archivo aún no existe (no se ha pulsado «Guardar y comprobar» en la app), créalo con `{ "despertador": ["21:53", "21:56"] }`. Así la app enseña esas horas como la próxima pasada del bot. Ojo: si el archivo queda mal escrito, el bot no lo puede leer y trabaja como si no hubiera perfil (por ejemplo, reserva aunque esté en pausa). Si cambias las horas en cron-job.org, cámbialas también aquí.
 
 Cuando caduque el token, crea otro y cámbialo en las dos tareas.
 
