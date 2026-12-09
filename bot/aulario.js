@@ -14,6 +14,21 @@ const UA = 'Mozilla/5.0 (compatible; CabinaRCSMM/1.0; reservas personales)';
 // Fallos al conectar (DNS, conexión rechazada o que no llegó a abrirse): la petición no salió.
 // ECONNRESET, UND_ERR_SOCKET o un tiempo agotado no entran: ahí la petición pudo llegar.
 const FALLOS_AL_CONECTAR = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+// Si el Aulario frena (403/429), el cliente se calla un rato antes de la siguiente petición: con un bloqueo que se alarga
+// con cada petición (tipo mod_evasive), reintentar cada pocos segundos no saldría nunca. Si tras esperar sigue frenando,
+// la espera crece; con Retry-After se espera lo que pida (hasta un minuto).
+const FRENO_MS = [3_000, 12_000, 20_000];
+const FRENO_SEGUIDOS_MS = 60_000;
+const FRENO_MAX_MS = 60_000;
+
+/** Retry-After (segundos o fecha HTTP) → ms; 0 si no hay o no se entiende */
+export function retryAfterMs(v, ahora) {
+  const s = String(v ?? '').trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return Number(s) * 1000;
+  const d = Date.parse(s);
+  return Number.isFinite(d) ? Math.max(0, d - ahora) : 0;
+}
 
 const ROLES_CODEX = {
   STUDENT: 'ALUM',
@@ -69,21 +84,56 @@ function parsearJSON(texto, fichero) {
 }
 
 export class Aulario {
-  constructor({ base = BASE_AULARIO, fetchImpl = globalThis.fetch, dormir = (ms) => new Promise((r) => setTimeout(r, ms)), centroPreferido = '', esperaReservaMs = 90000 } = {}) {
+  /** `temporizador(ms)` → { signal, cancelar } (las pruebas lo cambian por uno de tiempo virtual); `ahoraMs` para medir;
+   *  `observar(m)` recibe cada respuesta { fichero, accion, t0, t1, status, fecha } (la cabecera Date sirve para saber
+   *  la hora del Aulario). */
+  constructor({
+    base = BASE_AULARIO,
+    fetchImpl = globalThis.fetch,
+    dormir = (ms) => new Promise((r) => setTimeout(r, ms)),
+    centroPreferido = '',
+    esperaReservaMs = 90000,
+    temporizador = (ms) => ({ signal: AbortSignal.timeout(ms), cancelar() {} }),
+    ahoraMs = () => Date.now(),
+  } = {}) {
     this.base = base;
     this.esperaReservaMs = esperaReservaMs; // reservar: mejor esperar de más que repetir una reserva que sí entró
     this.fetch = fetchImpl;
     this.dormir = dormir;
     this.centroPreferido = centroPreferido;
+    this.temporizador = temporizador;
+    this.ahoraMs = ahoraMs;
+    this.observar = null;
     this.centro = null;
     this.sesion = null;
     this.peticiones = 0;
+    this.frenoHasta = 0; // hasta cuándo callarse tras un 403/429
+    this.frenos = 0; // frenos seguidos (tras esperar, otro freno: más espera)
+    this.frenoDesde = -Infinity;
+    // Un 403/429 a una búsqueda solo calla las búsquedas (son informativas; puede ser un límite solo de buscar):
+    // las reservas no esperan por él. Si el límite es de todo, la primera reserva rechazada calla todo.
+    this.frenoBusqueda = { hasta: 0, frenos: 0, desde: -Infinity };
   }
 
-  async post(fichero, cuerpo, { intentos = 3, timeoutMs = 20000 } = {}) {
+  /** Hasta cuándo (ms) espera una petición con esa `accion` por un 403/429 anterior. */
+  frenadoHasta(accion = '') {
+    return Math.max(this.frenoHasta, accion === 'buscarDisponibilidad' ? this.frenoBusqueda.hasta : 0);
+  }
+
+  /** `meta` (opcional): se rellena con los tiempos, el estado HTTP y la cabecera Date del último intento. */
+  async post(fichero, cuerpo, { intentos = 3, timeoutMs = 20000, meta = null } = {}) {
     let ultimo = null;
     let sinEnviar = true; // ningún intento llegó a salir
+    const accion = cuerpo?.accion || '';
     for (let i = 0; i < intentos; i++) {
+      // (mientras se espera puede llegar otro freno: se vuelve a mirar)
+      for (let k = 0; k < 4; k++) {
+        const espera = this.frenadoHasta(accion) - this.ahoraMs();
+        if (espera <= 0) break;
+        await this.dormir(espera);
+      }
+      const tmp = this.temporizador(timeoutMs);
+      const m = { fichero, accion: cuerpo?.accion || '', t0: this.ahoraMs(), t1: null, status: 0, fecha: null };
       try {
         this.peticiones++;
         const r = await this.fetch(this.base + fichero, {
@@ -96,17 +146,30 @@ export class Aulario {
           body: JSON.stringify(cuerpo),
           // Nunca reenviar el cuerpo (usuario, contraseña) a otra dirección: un 3xx se trata como error
           redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: tmp.signal,
         });
+        m.t1 = this.ahoraMs();
+        m.status = r.status;
+        m.fecha = r.headers?.get?.('date') || null;
+        if (r.status === 403 || r.status === 429) this.#frenar(r, m.t0, accion === 'buscarDisponibilidad' ? this.frenoBusqueda : null);
+        this.#observar(m);
         const texto = await r.text();
-        if (!r.ok) throw new ErrorAulario(r.status >= 500 ? 'red' : 'http', `El Aulario respondió HTTP ${r.status} (${fichero})`);
+        if (!r.ok) {
+          const err = new ErrorAulario(r.status >= 500 ? 'red' : 'http', `El Aulario respondió HTTP ${r.status} (${fichero})`);
+          err.status = r.status;
+          throw err;
+        }
         return parsearJSON(texto, fichero);
       } catch (e) {
         ultimo = e;
+        m.t1 ??= this.ahoraMs();
         if (e instanceof ErrorAulario || !FALLOS_AL_CONECTAR.has(e?.cause?.code ?? e?.code)) sinEnviar = false;
         const reintentable = !(e instanceof ErrorAulario) || e.motivo === 'red';
         if (!reintentable || i === intentos - 1) break;
         await this.dormir(1000 * (i + 1));
+      } finally {
+        tmp.cancelar();
+        if (meta) Object.assign(meta, m);
       }
     }
     if (ultimo instanceof ErrorAulario) throw ultimo;
@@ -115,9 +178,62 @@ export class Aulario {
     throw err;
   }
 
+  /** Un 403/429: silencio antes de la siguiente petición. Solo crece si la petición salió ya sabiendo del freno
+   *  anterior (las que iban en camino cuando llegó no cuentan como «otro freno»). */
+  #frenar(r, t0, solo = null) {
+    const t = this.ahoraMs();
+    // `solo`: el freno de las búsquedas (si no, el de todo el cliente)
+    const f = solo || { hasta: this.frenoHasta, frenos: this.frenos, desde: this.frenoDesde };
+    if (!f.frenos || t - f.desde >= FRENO_SEGUIDOS_MS) {
+      f.frenos = 1;
+      f.desde = t;
+    } else if (t0 >= f.desde) {
+      f.frenos++;
+      f.desde = t;
+    }
+    const pide = retryAfterMs(r.headers?.get?.('retry-after'), t);
+    const ms = Math.min(FRENO_MAX_MS, Math.max(FRENO_MS[Math.min(f.frenos, FRENO_MS.length) - 1], pide));
+    f.hasta = Math.max(f.hasta, t + ms);
+    if (!solo) Object.assign(this, { frenoHasta: f.hasta, frenos: f.frenos, frenoDesde: f.desde });
+  }
+
+  #observar(m) {
+    try {
+      this.observar?.({ ...m });
+    } catch {
+      /* quien observa no puede romper una petición */
+    }
+  }
+
+  /** Abre `n` conexiones con el servidor del Aulario antes de una apertura (la página pública de la app, la misma que
+   *  carga un navegador): así los disparos de la apertura no pierden tiempo en conectar. Nunca lanza. */
+  async calentar(n = 1, timeoutMs = 2500) {
+    if (this.frenoHasta > this.ahoraMs()) return; // frenando: ni calentar
+    const url = new URL('../../', this.base).href; // …/appaulario/
+    await Promise.all(
+      Array.from({ length: Math.max(0, n) }, async () => {
+        const tmp = this.temporizador(timeoutMs);
+        const m = { fichero: '', accion: 'calentar', t0: this.ahoraMs(), t1: null, status: 0, fecha: null };
+        try {
+          this.peticiones++;
+          const r = await this.fetch(url, { method: 'GET', headers: { 'User-Agent': UA }, redirect: 'manual', signal: tmp.signal });
+          m.t1 = this.ahoraMs();
+          m.status = r.status;
+          m.fecha = r.headers?.get?.('date') || null;
+          this.#observar(m);
+          await r.text().catch(() => '');
+        } catch {
+          /* calentar es opcional */
+        } finally {
+          tmp.cancelar();
+        }
+      }),
+    );
+  }
+
   /** Localiza el RCSMM (o el centro indicado por nombre exacto o IDCentro). */
-  async buscarCentro(preferido = this.centroPreferido) {
-    const d = await this.post('selcentro.php', {});
+  async buscarCentro(preferido = this.centroPreferido, op = {}) {
+    const d = await this.post('selcentro.php', {}, op);
     const lista = Array.isArray(d?.Centros) ? d.Centros : [];
     if (!lista.length) throw new ErrorAulario('centro', 'El Aulario no devolvió la lista de centros');
     const pref = normalizar(preferido);
@@ -156,10 +272,11 @@ export class Aulario {
     return this.centro;
   }
 
-  async login(usuario, contrasena) {
-    if (!this.centro) await this.buscarCentro();
+  /** `op` (opcional): intentos y espera por petición, como en post(). */
+  async login(usuario, contrasena, op = {}) {
+    if (!this.centro) await this.buscarCentro(undefined, op);
     const { id, tipocentro, centro, codexPro } = this.centro;
-    const d = await this.post('login.php', { id, usuario, contrasena, tipocentro, centro });
+    const d = await this.post('login.php', { id, usuario, contrasena, tipocentro, centro }, op);
     if (!d || d.Clave === undefined || d.Clave === null || d.Clave === '' || d.Clave === 0) {
       throw new ErrorAulario('credenciales', 'El Aulario no acepta ese usuario y contraseña');
     }
@@ -182,8 +299,8 @@ export class Aulario {
     return this.sesion.alldata;
   }
 
-  async cargarConfig() {
-    const d = await this.post('addpre.php', { alldata: this.#alldata(), idioma: IDIOMA });
+  async cargarConfig(op = undefined) {
+    const d = await this.post('addpre.php', { alldata: this.#alldata(), idioma: IDIOMA }, op);
     if (!d || typeof d !== 'object') throw new ErrorAulario('sesion', 'El Aulario no devolvió tu configuración');
     const cfg = Array.isArray(d.Aulas_ConfigGeneral) ? d.Aulas_ConfigGeneral[0] : d.Aulas_ConfigGeneral;
     const usuario = Array.isArray(d.Usuarios) ? d.Usuarios[0] : null;
@@ -194,10 +311,10 @@ export class Aulario {
     return { cfg, usuario: usuario || {}, servicios, aviso: limpiarTexto(d.avisoEstado, 600) };
   }
 
-  async textos() {
+  async textos(op = undefined) {
     if (!this.centro) await this.buscarCentro();
     const { id, tipocentro, centro } = this.centro;
-    const d = await this.post('IdiomasTextos.php', { id, idioma: IDIOMA, tipocentro, centro });
+    const d = await this.post('IdiomasTextos.php', { id, idioma: IDIOMA, tipocentro, centro }, op);
     return d && typeof d === 'object' && !Array.isArray(d) ? d : {};
   }
 
@@ -222,8 +339,10 @@ export class Aulario {
     };
   }
 
-  /** Una sola petición (sin reintentos: reservar no es idempotente). */
-  async reservar({ fecha, desde, hasta, codigoAula, contrasena, detalle = 'Estudio', observaciones = '', formu = {}, esperaMs = this.esperaReservaMs }) {
+  /** Una sola petición (sin reintentos: reservar no es idempotente). `sinTope`: espera `esperaMs` aunque pase del
+   *  máximo normal (en la apertura, como un navegador: cortar no deshace nada en el servidor, solo pierde la respuesta).
+   *  Toda respuesta trae `aviso` (el texto del Aulario, '' si no hay). */
+  async reservar({ fecha, desde, hasta, codigoAula, contrasena, detalle = 'Estudio', observaciones = '', formu = {}, esperaMs = this.esperaReservaMs, sinTope = false, meta = null }) {
     const d = await this.post(
       'addpre.php',
       {
@@ -240,14 +359,14 @@ export class Aulario {
         Codigo_Aula: codigoAula,
         idioma: IDIOMA,
       },
-      { intentos: 1, timeoutMs: Math.min(esperaMs ?? this.esperaReservaMs, this.esperaReservaMs) },
+      { intentos: 1, timeoutMs: sinTope ? esperaMs : Math.min(esperaMs ?? this.esperaReservaMs, this.esperaReservaMs), meta },
     );
     const aviso = limpiarTexto(d?.avisoEstado, 600);
-    if (!d || d.PasswordOK == null) return { ok: false, motivo: 'respuesta', mensaje: aviso || 'El Aulario no confirmó la reserva' };
-    if (`${d.PasswordOK.Clave}` !== this.sesion.clave) return { ok: false, motivo: 'contrasena', mensaje: 'El Aulario rechazó la contraseña' };
-    if (d.sigue_disponible == null) return { ok: false, motivo: 'respuesta', mensaje: aviso || 'El Aulario no confirmó la reserva' };
-    if (!d.sigue_disponible) return { ok: false, motivo: 'ocupada', mensaje: aviso || 'La cabina ya no estaba libre' };
-    return { ok: true, mensaje: aviso };
+    if (!d || d.PasswordOK == null) return { ok: false, motivo: 'respuesta', mensaje: aviso || 'El Aulario no confirmó la reserva', aviso };
+    if (`${d.PasswordOK.Clave}` !== this.sesion.clave) return { ok: false, motivo: 'contrasena', mensaje: 'El Aulario rechazó la contraseña', aviso };
+    if (d.sigue_disponible == null) return { ok: false, motivo: 'respuesta', mensaje: aviso || 'El Aulario no confirmó la reserva', aviso };
+    if (!d.sigue_disponible) return { ok: false, motivo: 'ocupada', mensaje: aviso || 'La cabina ya no estaba libre', aviso };
+    return { ok: true, mensaje: aviso, aviso };
   }
 
   /** Reservas futuras. Lanza ErrorAulario('formato') si la respuesta no parece la de siempre:
@@ -268,6 +387,7 @@ export class Aulario {
         desde: normHora(r.Hora_Inicio),
         hasta: normHora(r.Hora_Fin),
         aula: limpiarTexto(r.Descripcion, 120),
+        codigo: r.Aula != null && r.Aula !== '' ? limpiarTexto(String(r.Aula), 40) : '',
         detalle: limpiarTexto(r.ReservaDetalle, 120),
       }));
     // Una reserva que no se entiende no puede tirarse sin más: el bot creería que no la tienes y podría repetirla

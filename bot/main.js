@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import * as P from '../lib/plan.js';
 import { Aulario, ErrorAulario } from './aulario.js';
 import { avisar } from './avisos.js';
+import { avisarFallosDeLimpieza, limpiarDuplicadas, reservaDeCabina, V as VOLEA, volea, voleaPorRevisar } from './volea.js';
 
 export const ARCHIVOS = { perfil: 'perfil.json', solicitudes: 'solicitudes.json', estado: 'estado.json' };
 
@@ -27,12 +28,18 @@ const MOTIVOS_SIN_ABRIR = new Set(['fuera_de_plazo', 'sin_resultados', 'aviso'])
 const RED_LISTA_PRORROGA = { intentos: 1, timeoutMs: 8_000 }; // la lista antes de cada vuelta de la prórroga: sin colgarse
 const ESPERA_INTERNA_MAX_MS = 150_000; // el bot solo espera por sí mismo aperturas muy cercanas
 const ANTELACION_ARRANQUE_S = 45; // el paso "sleep" despierta al bot 45 s antes de la apertura
+// …y 2 min antes si la apertura va con volea: entrar en el Aulario puede tardar si ya va atascado antes de las 22:00
+// (siempre por debajo de ESPERA_INTERNA_MAX_MS: si no, la pasada no esperaría por sí misma a la apertura)
+const ANTELACION_VOLEA_S = 120;
 const ESPERA_MAX_NO_PROGRAMADA_MIN = 10; // si la app guarda algo justo antes de una apertura, esa pasada hace de francotirador
 const AGRUPAR_MS = 30_000; // aperturas a menos de 30 s entre sí van en la misma ráfaga
 const RECIEN_ABIERTA_MS = 5 * 60_000; // si GitHub arrancó tarde y la apertura fue hace menos de esto, ráfaga igualmente
 const MARGEN_APERTURA_MS = 2_000; // lo de antes de una apertura (lista, anulaciones) acaba como tarde esto antes
 const RED_RAFAGA = { intentos: 1, timeoutMs: 45_000 }; // en la ráfaga: una espera larga mejor que tres cortas (buscar no repite nada)
 const RED_COMPARTIDA = { intentos: 1, timeoutMs: 20_000 }; // ráfaga con otros días esperando su turno
+// Tras una volea (bot/volea.js) el Aulario puede ir atascado: esperas largas, como un navegador
+const RED_VOLEA = { intentos: 1, timeoutMs: 60_000 };
+const ESPERA_RESERVA_VOLEA_MS = 90_000;
 const TURNO_COMPARTIDO_MS = 25_000; // en una ráfaga compartida, tras una «ocupada» se cede el turno si ya lleva esto
 // Una pasada HH:52 se encarga de las aperturas de HH+1:00 a HH+1:45 (antelación en horas, de 15 en 15 min):
 // tras una ráfaga espera a la siguiente, y el presupuesto llega hasta la última
@@ -44,6 +51,11 @@ const HUERFANA_MAX_MS = 64 * 60_000;
 // se relee un poco antes de la apertura, como hace el paso «Releer los datos» de reservar.yml tras el sleep
 const RELEER_SI_ESPERA_MS = 3 * 60_000;
 const RELEER_ANTES_MS = 40_000;
+// …y si lo leído al arrancar es de más de 45 s antes de la apertura (la pasada despertó antes por la volea), se relee
+// también aunque al final no vaya la volea o los pasos de antes fuesen lentos, mientras queden al menos 20 s (el git pull
+// suele tardar 1-2 s; si tarda sus 15 s máximos, la volea empieza igual antes de la hora, con menos preparación)
+const RELEER_DATOS_VIEJOS_MS = RELEER_ANTES_MS + 5_000;
+const RELEER_MIN_MS = 20_000;
 const PRESUPUESTO_PASADA_MS = 50 * 60_000; // ninguna pasada trabaja más de esto (sin contar la espera inicial)
 const ESPERA_DUDOSA_MS = 10 * 60_000; // tras una respuesta dudosa, ni en esa pasada ni en estos minutos se reserva otra vez ese día
 // Con más días en la misma ráfaga, una reserva colgada no puede dejar a los demás sin su minuto
@@ -97,6 +109,9 @@ export function normalizarEstado(e) {
     anuladas: Array.isArray(o.anuladas) ? o.anuladas.slice(-100) : [],
     centro: o.centro || null,
     ultimaEjecucion: o.ultimaEjecucion || null,
+    // Lo apuntado en las últimas aperturas con volea (tiempos, respuestas) y lo aprendido del Aulario
+    aperturas: Array.isArray(o.aperturas) ? o.aperturas.slice(-VOLEA.APERTURAS_MAX) : [],
+    aulario: o.aulario && typeof o.aulario === 'object' && !Array.isArray(o.aulario) ? o.aulario : {},
   };
 }
 
@@ -181,7 +196,7 @@ export function comprobacionDeLaEjecucion(perfilInicio, estado) {
 }
 
 /** Segundos que conviene dormir antes de lanzar `reservar` (solo en pasadas programadas). */
-export function calcularEspera({ perfil, doc, estado, ahora, maxMin = P.ESPERA_MAX_MIN, horasBot = null, comprobarAntes = null, programada = true }) {
+export function calcularEspera({ perfil, doc, estado, ahora, maxMin = P.ESPERA_MAX_MIN, horasBot = null, comprobarAntes = null, programada = true, volea = false }) {
   // Con la contraseña rechazada, esperar solo si esta ejecución va a poder comprobar otra (la misma regla que al reservar)
   if (perfil.pausado || (estado.credenciales?.estado === 'error' && !cuentaDeLaEjecucion(perfil, estado, comprobarAntes).pideComprobar)) return 0;
   const limite = ahora.getTime() + maxMin * 60000;
@@ -221,17 +236,19 @@ export function calcularEspera({ perfil, doc, estado, ahora, maxMin = P.ESPERA_M
   const cubrir = ultima + (programada ? RECIEN_ABIERTA_MS : 0);
   let corte = cuartoAntes(estado.reglas, perfil.apertura, deMejor, ahora.getTime() + arranque, mejor.getTime());
   while (corte && corte - arranque + alcance < cubrir) corte = cuartoAntes(estado.reglas, perfil.apertura, deMejor, corte, mejor.getTime());
-  return Math.max(0, Math.floor(((corte ?? mejor.getTime()) - ahora.getTime()) / 1000) - ANTELACION_ARRANQUE_S);
+  // Con volea (y si lo que despierta es su apertura principal), un poco antes
+  const conVolea = volea && perfil.volea !== false && !corte && esAperturaPrincipal(deMejor, estado.reglas, perfil.apertura, mejor.getTime());
+  return Math.max(0, Math.floor(((corte ?? mejor.getTime()) - ahora.getTime()) / 1000) - (conVolea ? ANTELACION_VOLEA_S : ANTELACION_ARRANQUE_S));
 }
 
-export async function planificar({ datos, evento, ahora = new Date(), horasBot = null, comprobarAntes = null }) {
+export async function planificar({ datos, evento, ahora = new Date(), horasBot = null, comprobarAntes = null, volea = false }) {
   const avisos = [];
   const perfil = normalizarPerfil(await leer(path.join(datos, ARCHIVOS.perfil), avisos));
   const doc = normalizarDoc(await leer(path.join(datos, ARCHIVOS.solicitudes), avisos));
   const estado = normalizarEstado(await leer(path.join(datos, ARCHIVOS.estado), avisos));
   // Las pasadas programadas pueden esperar hasta ~1 h; las lanzadas desde la app solo unos minutos
   const maxMin = evento === 'schedule' ? P.ESPERA_MAX_MIN : ESPERA_MAX_NO_PROGRAMADA_MIN;
-  return calcularEspera({ perfil, doc, estado, ahora, maxMin, horasBot: evento === 'schedule' ? horasBot : null, comprobarAntes, programada: evento === 'schedule' });
+  return calcularEspera({ perfil, doc, estado, ahora, maxMin, horasBot: evento === 'schedule' ? horasBot : null, comprobarAntes, programada: evento === 'schedule', volea });
 }
 
 // ---------------------------------------------------------------- reservar
@@ -251,6 +268,8 @@ export async function ejecutar({
   horasBot = null,
   comprobarAntes = null,
   actualizarDatos = async () => {}, // en GitHub: trae lo que la app guardó mientras la pasada esperaba (git pull)
+  // Disparos directos en la apertura (bot/volea.js): la línea de órdenes la activa; `"volea": false` en el perfil la quita
+  volea: conVolea = process.env.CABINA_VOLEA_FORZADA === '1',
 } = {}) {
   const ruta = (k) => path.join(datos, ARCHIVOS[k]);
   const avisosLectura = [];
@@ -280,6 +299,7 @@ export async function ejecutar({
     pideComprobar,
     peticion,
     inicio: t0,
+    datosEn: t0, // cuándo se leyó lo que guardó la app (al arrancar; luego, la última relectura)
     fin: t0 + PRESUPUESTO_PASADA_MS,
     cli: null,
     vistas: new Map(),
@@ -297,6 +317,9 @@ export async function ejecutar({
     pausadaDurante: false, // la app pausó el bot mientras la pasada esperaba una apertura
     pendientes: [], // lo que esta pasada intenta reservar (también lo que la app añade mientras espera: releerDatos)
     rechazoCopiado: false, // contestó «Comprobar ahora» con el rechazo de la petición a la que sustituyó (sin entrar)
+    volea: !!conVolea && perfil.volea !== false,
+    muestras: [], // hora del Aulario (cabeceras Date) de las últimas respuestas: { t0, t1, fecha }
+    mensajes: [], // avisos que no salen de comparar estados (p. ej. reservas de más anuladas)
   };
   try {
     await trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar });
@@ -305,6 +328,12 @@ export async function ejecutar({
     resumen.error = e instanceof ErrorAulario ? e.message : `Error inesperado: ${e?.message || e}`;
     if (!(e instanceof ErrorAulario)) resumen.inesperado = true;
     log(`✖ ${resumen.error}`);
+    // Murió antes de disparar con una apertura encima: sin esto nadie se enteraría (la solicitud sigue «pendiente»)
+    const sinEntrar = (ctx.aperturaSinEntrar || []).filter((s) => !P.FINALES.has(estado.solicitudes[s.id]?.estado));
+    if (sinEntrar.length) {
+      const franjas = [...new Set(sinEntrar.map((s) => `${P.fechaCorta(s.fecha)} ${s.desde}–${s.hasta}`))].join(', ');
+      ctx.mensajes.push(`⚠️ El Aulario no me dejó entrar a tiempo para la apertura (${franjas}): ${e instanceof ErrorAulario && e.motivo === 'red' ? 'no contestaba' : 'dio un error'}. Si puedes, mira tú en la app oficial; lo intento otra vez en la siguiente pasada.`);
+    }
   } finally {
     resumen.fin = ahora().toISOString();
     if (ctx.cli) resumen.peticiones = ctx.cli.peticiones;
@@ -313,7 +342,7 @@ export async function ejecutar({
     await escribirAtomico(ruta('estado'), estado);
   }
   // Con una comprobación posterior pendiente, el rechazo de esta (contraseña ya sustituida) no se avisa: avisa la siguiente
-  const mensajes = mensajesDeCambios(previo, estado, doc, { avisarCuenta: !pedidaTarde && !ctx.rechazoCopiado });
+  const mensajes = [...mensajesDeCambios(previo, estado, doc, { avisarCuenta: !pedidaTarde && !ctx.rechazoCopiado }), ...ctx.mensajes];
   if (mensajes.length && perfil.avisos.ntfy) await notificar(perfil.avisos.ntfy, mensajes);
   return estado;
 }
@@ -362,7 +391,9 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
     resumen.resultado = 'credenciales_incorrectas';
     return;
   }
-  if (perfil.pausado && !pideComprobar && !doc.anular.length) {
+  // Reservas de más de una volea (o respuestas que pudieron entrar tarde): se miran aunque esté en pausa
+  const revisarVolea = voleaPorRevisar(estado, t.getTime());
+  if (perfil.pausado && !pideComprobar && !doc.anular.length && !revisarVolea) {
     resumen.resultado = 'pausado';
     return;
   }
@@ -377,7 +408,12 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   // Reservas ya conseguidas: de vez en cuando se mira si siguen ahí (p. ej. si se anuló desde la app oficial)
   const reservadasFuturas = doc.solicitudes.some((s) => estado.solicitudes[s.id]?.estado === 'reservada' && s.fecha >= hoy);
   const necesita =
-    pideComprobar || reservando || anularPend.length > 0 || (vivas.length > 0 && (!estado.reglas || catalogoViejo || reservasViejas)) || (reservadasFuturas && reservasViejas);
+    pideComprobar ||
+    reservando ||
+    anularPend.length > 0 ||
+    revisarVolea ||
+    (vivas.length > 0 && (!estado.reglas || catalogoViejo || reservasViejas)) ||
+    (reservadasFuturas && reservasViejas);
   if (!necesita) {
     if (!perfil.pausado) marcarFuturas(ctx, antes.futuras);
     resumen.resultado = perfil.pausado ? 'pausado' : 'nada_que_hacer';
@@ -386,9 +422,31 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
 
   // 3) Entrar
   const cli = (ctx.cli = cliente || new Aulario({ centroPreferido, dormir: ctx.dormir }));
+  // Cada respuesta trae la hora del Aulario (cabecera Date): sirve para disparar a su hora en la volea
+  cli.ahoraMs = () => ctx.ahora().getTime();
+  cli.observar = (m) => {
+    if (!m?.fecha) return;
+    ctx.muestras.push({ t0: m.t0, t1: m.t1, fecha: m.fecha, post: !!m.fichero });
+    if (ctx.muestras.length > 40) ctx.muestras.shift();
+  };
+  // Con una apertura encima (volea), entrar no puede comerse la apertura: una sola espera larga por petición (como
+  // RED_VOLEA) y, si el Aulario no contesta, se reintenta hasta T + TARDE_MS en vez de dar la pasada por perdida
+  const cercaEntrar = primeraApertura(antes.inminentes);
+  const opEntrar = ctx.volea && cercaEntrar ? { intentos: 1, timeoutMs: 60_000 } : {};
+  ctx.aperturaSinEntrar = ctx.volea && cercaEntrar && !perfil.pausado ? antes.inminentes.map((x) => x.s) : null; // si muere antes de disparar, se le dice
   try {
-    await cli.buscarCentro(centroPreferido);
-    await cli.login(usuario, contrasena);
+    for (;;) {
+      try {
+        if (!cli.centro) await cli.buscarCentro(centroPreferido, opEntrar);
+        await cli.login(usuario, contrasena, opEntrar);
+        break;
+      } catch (e2) {
+        const seguir = ctx.volea && cercaEntrar && e2 instanceof ErrorAulario && e2.motivo === 'red' && ctx.ahora().getTime() + 2_000 < cercaEntrar + VOLEA.TARDE_MS;
+        if (!seguir) throw e2;
+        log(`No se pudo entrar en el Aulario (${e2.message}); lo intento otra vez`);
+        await ctx.dormir(2_000);
+      }
+    }
   } catch (e) {
     if (e instanceof ErrorAulario && (e.motivo === 'credenciales' || e.motivo === 'rol')) {
       // Con una comprobación pedida mientras esperaba, la contraseña de esta ejecución puede ser la vieja: no se da por mala
@@ -403,12 +461,39 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   estado.centro = { nombre: cli.centro.nombre };
 
   // 4) Normas del conservatorio
-  const cfg = await cli.cargarConfig();
+  // Con volea y una apertura encima, una sola espera que acabe antes de ella; si el Aulario va tan atascado que no
+  // contesta, se sigue con las normas de la última vez (la contraseña ya la aceptó al entrar): la apertura no espera
+  const cerca = primeraApertura(antes.inminentes);
+  const redAntes = ctx.volea ? redHasta(ctx, cerca, VOLEA.ANTES_MS + 1_000) : undefined;
+  let cfg;
+  for (let vez = 0; ; vez++) {
+    try {
+      cfg = await cli.cargarConfig(vez && ctx.volea ? redHasta(ctx, cerca, VOLEA.ANTES_MS + 1_000) : redAntes);
+      break;
+    } catch (e) {
+      const planB = ctx.volea && cerca && previo.reglas && e instanceof ErrorAulario;
+      // Sin sesión ('{}'): una vez más (si de verdad no hubiera sesión, los disparos darían «dudosas» que no son)
+      if (planB && e.motivo === 'sesion' && !vez) continue;
+      // Sin respuesta, un 403/429 (el cliente ya se calla lo que toca) o un texto de error del PHP: las de la última vez
+      if (!(planB && ['red', 'http', 'formato'].includes(e.motivo))) throw e;
+      ctx.log(`No se pudieron leer las normas del Aulario (${e.message}); sigo con las de la última vez`);
+      resumen.aviso = 'El Aulario no contestó al leer sus normas; se usaron las de la última vez';
+      cfg = null;
+      break;
+    }
+  }
+  if (!cfg) {
+    estado.credenciales = { ...previo.credenciales, estado: 'ok', mensaje: '', comprobado: t.toISOString(), peticion: ctx.peticion, rol: cli.sesion.tipousuario };
+    return trabajarConReglas(ctx, { antes, vivas, hoy, t, catalogoViejo, anularPend, pideComprobar, reglas: previo.reglas });
+  }
   let etiquetas = previo.reglas?.etiquetas;
   let etiquetasActualizado = previo.reglas?.etiquetasActualizado || null;
-  if (!etiquetas || edad(etiquetasActualizado, t) > ETIQUETAS_CADUCAN_MS) {
+  // (con una apertura a menos de 3 min y etiquetas de antes, se refrescan en otra pasada: la apertura no espera)
+  const aperturaEncima = ctx.volea && cerca && cerca - ctx.ahora().getTime() < 180_000;
+  if (!etiquetas || (edad(etiquetasActualizado, t) > ETIQUETAS_CADUCAN_MS && !aperturaEncima)) {
     try {
-      const tx = await cli.textos();
+      // (la espera se recalcula: las normas pueden haberse comido el margen)
+      const tx = await cli.textos(ctx.volea ? redHasta(ctx, cerca, VOLEA.ANTES_MS + 1_000) : undefined);
       etiquetas = Object.fromEntries(ETIQUETAS.filter((k) => tx[k] != null && tx[k] !== '').map((k) => [k, P.limpiarTexto(tx[k], 80)]));
       etiquetasActualizado = t.toISOString();
     } catch {
@@ -434,10 +519,17 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
     rol: cli.sesion.tipousuario,
   };
   estado.catalogo.servicios = cfg.servicios;
+  return trabajarConReglas(ctx, { antes, vivas, hoy, t, catalogoViejo, anularPend, pideComprobar, reglas });
+}
+
+/** Desde la lista de reservas hasta el final de la pasada, con las normas ya leídas (o las de la última vez). */
+async function trabajarConReglas(ctx, { antes, vivas, hoy, t, catalogoViejo, anularPend, pideComprobar, reglas }) {
+  const { estado, perfil, ahora } = ctx;
+  const resumen = estado.ultimaEjecucion;
 
   // 5) Reservas que ya tiene en el Aulario (si falla, se sigue: lo importante es no perder la apertura,
-  //    así que con una apertura cerca se espera como mucho hasta un poco antes)
-  await refrescarSeguro(ctx, redHasta(ctx, primeraApertura(antes.inminentes)));
+  //    así que con una apertura cerca se espera como mucho hasta un poco antes; con volea, hasta antes de que empiece)
+  await refrescarSeguro(ctx, redHasta(ctx, primeraApertura(antes.inminentes), ctx.volea ? VOLEA.ANTES_MS + 1_000 : MARGEN_APERTURA_MS));
 
   // 6) Reconciliar las solicitudes con las reservas reales
   if (ctx.listaOk) reconciliar(ctx, vivas, hoy);
@@ -450,6 +542,8 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   // 8) Anulaciones pedidas desde la app. Con una apertura cerca, antes de ella solo las que caben (una anulación
   //    puede liberar el máximo de reservas para lo que se abre); el resto, después de la ráfaga.
   await anulaciones(ctx, anularPend, proxima);
+  // …y las reservas de más que dejó una volea anterior (si no hay una apertura encima: si no, después)
+  if (!proxima || proxima - ahora().getTime() > 90_000) await limpiarDuplicadasSeguro(ctx);
 
   // 9) Reservar
   if (perfil.pausado) {
@@ -464,6 +558,7 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
     const anuladasAntes = estado.anuladas.length;
     // Primero las aperturas inminentes (lo que más prisa corre); luego las anulaciones que no cabían antes y los días
     // que ya estaban abiertos. Las huérfanas lejanas de una pasada push, al final (siguientesAperturas)
+    ctx.aperturaSinEntrar = null; // de aquí en adelante, lo que pase lo cuentan los avisos de siempre
     if (plan.inminentes.length) await aperturas(ctx, plan.inminentes, pendientes, reglas, { huerfanas: false });
     if (proxima) await anularPendientes(ctx);
     // Una anulación puede haber liberado el máximo de reservas: lo que en esta pasada dio «máximo», otra vez
@@ -512,6 +607,11 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   if (ctx.contrasenaMal) {
     estado.credenciales = { ...estado.credenciales, estado: 'error', motivo: 'contrasena', mensaje: 'El Aulario rechazó la contraseña al confirmar', comprobado: ahora().toISOString() };
   }
+
+  // Reservas de más de una volea (también de la de esta pasada si entraron tarde): con la última lista leída
+  if (!ctx.contrasenaMal) await limpiarDuplicadasSeguro(ctx);
+  // …y, una vez, las que siguen sin poder anularse
+  if (!ctx.contrasenaMal && ctx.listaOk) avisarFallosDeLimpieza(ctx);
 
   // 10) Lista de cabinas para la app
   if (!ctx.contrasenaMal && (catalogoViejo || pideComprobar || ctx.vistas.size)) await actualizarCatalogo(ctx, catalogoViejo || pideComprobar);
@@ -582,13 +682,13 @@ function primeraApertura(inminentes) {
   return inminentes.length ? Math.min(...inminentes.map((x) => x.cuando.getTime())) : null;
 }
 
-/** Con una apertura en `apertura` (ms), una sola espera que acabe antes de ella; sin apertura cerca, lo normal. */
-function redHasta(ctx, apertura) {
+/** Con una apertura en `apertura` (ms), una sola espera que acabe `antesMs` antes de ella; sin apertura cerca, lo normal. */
+function redHasta(ctx, apertura, antesMs = MARGEN_APERTURA_MS) {
   if (!apertura) return undefined;
   // Apertura pasada hace rato (GitHub arrancó tarde): la ráfaga ya llega tarde, y sin la lista podría repetir una reserva
   // hecha entretanto (a mano, o por una pasada que no llegó a guardar su estado). Mejor esperar la lista como en la ráfaga.
   if (ctx.ahora().getTime() - apertura > 30_000) return RED_COMPARTIDA;
-  const margen = apertura - MARGEN_APERTURA_MS - ctx.ahora().getTime();
+  const margen = apertura - antesMs - ctx.ahora().getTime();
   if (margen > 70_000) return undefined; // los 3 intentos normales (como mucho ~63 s) caben
   return { intentos: 1, timeoutMs: Math.max(1000, Math.min(20_000, margen - 500)) };
 }
@@ -707,7 +807,13 @@ function reconciliar(ctx, vivas, hoy) {
     if (!(e.reserva?.fecha >= manana)) continue;
     // Una sola lista sin ella puede ser un fallo puntual: hacen falta dos pasadas seguidas
     e.faltas = (e.faltas || 0) + 1;
-    if (e.faltas >= 2) Object.assign(e, { estado: 'anulada', motivo: 'desaparecida', mensaje: 'Ya no aparece en tus reservas del Aulario', faltas: undefined });
+    if (e.faltas < 2) continue;
+    // Si aún tiene otra para esas horas (p. ej. una que hizo ella a la vez, o una de más de la volea), sigue reservada con esa
+    const otra = P.reservaQueCubre(estado.reservas, s);
+    if (otra) {
+      ctx.mensajes.push(`⚠️ Tu reserva de ${e.aula || 'cabina'} · ${P.fechaCorta(s.fecha)} ${s.desde} ya no aparece en el Aulario; sigues teniendo ${otra.aula || 'otra cabina'} a esa hora.`);
+      marcarReservada(ctx, e, otra, e.mensaje || '');
+    } else Object.assign(e, { estado: 'anulada', motivo: 'desaparecida', mensaje: 'Ya no aparece en tus reservas del Aulario', faltas: undefined });
   }
   for (const s of vivas) {
     const e = estado.solicitudes[s.id];
@@ -890,7 +996,13 @@ async function intentar(ctx, s, { esperaMs, red, cederEn } = {}) {
       res = { ok: false, motivo: 'sin_respuesta', mensaje: err.message };
     }
     if (res.ok) {
-      const nueva = (await refrescarSeguro(ctx, red)) && P.reservaQueCubre(estado.reservas, s);
+      const leida = await refrescarSeguro(ctx, red);
+      // La que acaba de hacer (esa cabina, esas horas): la lleva la solicitud aunque otra cubra la franja (p. ej. una que
+      // ella hizo a mano a la vez). Tras una volea de esta franja, es del bot seguro (la limpieza de reservas de más
+      // puede anularla si entra tarde una mejor de la volea)
+      const mia = leida ? reservaDeCabina(ctx, s, a.codigo, e.volea) : null;
+      const nueva = leida && (mia || P.reservaQueCubre(estado.reservas, s));
+      if (mia && e.volea) (e.volea.extra ||= []).push(String(mia.id));
       if (nueva) return marcarReservada(ctx, e, nueva);
       return marcarDudosa(ctx, e, a, 'aceptada', 'El Aulario aceptó la reserva, pero aún no sale en tu lista; se comprobará');
     }
@@ -939,6 +1051,7 @@ async function aperturas(ctx, inminentes, pendientes, reglas, { huerfanas = true
     let grupo = cola.filter((x) => x.cuando - objetivo < AGRUPAR_MS);
     marcarFuturas(ctx, cola.filter((x) => !grupo.includes(x)));
     let ms = objetivo - ctx.ahora();
+    let releido = false;
     if (ms > 0) ctx.log(`Esperando a la apertura (${Math.round(ms / 1000)} s)…`);
     // En el hueco hasta la apertura, las anulaciones que queden (solo si caben enteras antes). Después se vuelve a medir
     // aunque no saliera ninguna: una que no contesta también gasta su espera
@@ -960,35 +1073,55 @@ async function aperturas(ctx, inminentes, pendientes, reglas, { huerfanas = true
       }
       // Espera larga sin pasar por «Releer los datos»: antes de la ráfaga, lo que la app guardó entretanto
       await ctx.dormir(ms - RELEER_ANTES_MS);
-      const releidas = ctx.anularReleidas;
-      const nuevas = await releerDatos(ctx);
-      if (ctx.pausadaDurante) break;
-      grupo = grupo.filter((x) => !ctx.descartadas.has(x.s.id));
-      // Lo que la app añadió entretanto y abre ahora (p. ej. un día quitado y vuelto a poner: id nuevo), a esta ráfaga
-      const t = ctx.ahora();
-      for (const x of clasificar(nuevas, ctx, t, reglas, objetivo - t + AGRUPAR_MS).inminentes) if (x.cuando - objetivo < AGRUPAR_MS) grupo.push(x);
+      grupo = await releerGrupo(ctx, grupo, objetivo, reglas);
+      if (!grupo) break;
       ms = objetivo - ctx.ahora();
-      // Una anulación pedida a la vez (p. ej. para hacer sitio a un día de esta ráfaga: máximo de reservas), si cabe antes
-      if (ctx.anularReleidas > releidas && ms > 30_000) {
-        await anularPendientes(ctx, objetivo.getTime());
-        ms = objetivo - ctx.ahora();
-      }
+      releido = true;
+    }
+    const T = objetivo.getTime();
+    // La volea solo si va todo el grupo: lo de fuera (p. ej. un reintento día a día) no puede esperar a que acabe
+    const voleaDe = (g) => (ctx.volea && g.length && g.every((x) => esAperturaPrincipal(x.s, reglas, ctx.perfil.apertura, T)) ? g : []);
+    let listaFrescaMs = LISTA_FRESCA_MS;
+    if (!releido && ctx.volea && T - ctx.datosEn > RELEER_DATOS_VIEJOS_MS && ms > RELEER_MIN_MS) {
+      // La volea despierta 2 min antes: lo que la app guardó entretanto (una pausa, un día quitado, una reserva hecha a
+      // mano), antes de disparar. También si al final va todo por el camino de siempre (p. ej. con un reintento día a día
+      // en el grupo) o si entrar en el Aulario fue lento y ya quedan menos de 40 s
+      if (ms > RELEER_ANTES_MS) await ctx.dormir(ms - RELEER_ANTES_MS);
+      grupo = await releerGrupo(ctx, grupo, objetivo, reglas);
+      if (!grupo) break;
+      ms = objetivo - ctx.ahora();
+      listaFrescaMs = 30_000;
     }
     if (grupo.length) {
       // La ráfaga decide con la lista de reservas (ya la tiene, se cruza): tras una espera larga del propio bot (desde el
       // corte del «sleep», hasta otra apertura de la pasada o una huérfana), no con la de hace rato, que no trae lo que se
       // reservó entretanto a mano (lo duplicaría, o reservaría encima). Como al arrancar: una espera corta que acaba antes
       // de la apertura; si no se puede leer, se sigue con la que había (la apertura no espera)
-      if (ctx.ahora().getTime() - ctx.listaEn > LISTA_FRESCA_MS) {
-        await refrescarSeguro(ctx, redHasta(ctx, objetivo.getTime()));
+      const deVolea = voleaDe(grupo);
+      if (ctx.ahora().getTime() - ctx.listaEn > listaFrescaMs) {
+        // (con volea, que acabe antes de que empiece: sus pasos de antes de la hora valen más que la lista)
+        await refrescarSeguro(ctx, redHasta(ctx, T, deVolea.length ? VOLEA.ANTES_MS + 1_000 : MARGEN_APERTURA_MS));
         ms = objetivo - ctx.ahora();
       }
-      if (ms > 0) await ctx.dormir(ms + 250);
-      await rafaga(
-        ctx,
-        grupo.map((x) => x.s),
-        new Date(ctx.ahora().getTime() + VENTANA_RAFAGA_MS),
-      );
+      if (deVolea.length) {
+        // Volea: empieza unos segundos antes (hora del Aulario, conexiones) y dispara a su hora. Lo que no se resuelva
+        // ahí sigue en la ráfaga de siempre (con esperas largas: el Aulario puede ir atascado)
+        if (ms > VOLEA.ANTES_MS) await ctx.dormir(ms - VOLEA.ANTES_MS);
+        const siguen = await voleaSegura(
+          ctx,
+          deVolea.map((x) => x.s),
+          T,
+        );
+        const resto = [...siguen, ...grupo.filter((x) => !deVolea.includes(x)).map((x) => x.s)].filter((s) => !P.FINALES.has(ctx.estado.solicitudes[s.id]?.estado));
+        if (resto.length && !ctx.contrasenaMal) await rafaga(ctx, resto, new Date(Math.max(ctx.ahora().getTime() + VENTANA_RAFAGA_MS, T + 150_000)), T);
+      } else {
+        if (ms > 0) await ctx.dormir(ms + 250);
+        await rafaga(
+          ctx,
+          grupo.map((x) => x.s),
+          new Date(ctx.ahora().getTime() + VENTANA_RAFAGA_MS),
+        );
+      }
     }
     for (const x of grupo) {
       hechas.add(x.s.id);
@@ -997,6 +1130,60 @@ async function aperturas(ctx, inminentes, pendientes, reglas, { huerfanas = true
     // ¿Otra apertura dentro de esta misma pasada? (p. ej. antelación en horas y dos días a horas cercanas)
     const resto = pendientes.filter((s) => !hechas.has(s.id) && !P.FINALES.has(ctx.estado.solicitudes[s.id].estado));
     cola = colaDeAperturas(ctx, resto, reglas, ctx.ahora(), { huerfanas });
+  }
+}
+
+/** Tras una espera del propio bot, antes de una ráfaga o volea: lo que la app guardó entretanto (días quitados, días
+ *  nuevos que abren con este grupo, anulaciones que caben antes). Devuelve el grupo al día, o null si la app pausó el bot. */
+async function releerGrupo(ctx, grupo, objetivo, reglas) {
+  const releidas = ctx.anularReleidas;
+  const nuevas = await releerDatos(ctx);
+  if (ctx.pausadaDurante) return null;
+  const g = grupo.filter((x) => !ctx.descartadas.has(x.s.id));
+  // Lo que la app añadió entretanto y abre ahora (p. ej. un día quitado y vuelto a poner: id nuevo), a esta ráfaga
+  const t = ctx.ahora();
+  for (const x of clasificar(nuevas, ctx, t, reglas, objetivo - t + AGRUPAR_MS).inminentes) if (x.cuando - objetivo < AGRUPAR_MS) g.push(x);
+  // Una anulación pedida a la vez (p. ej. para hacer sitio a un día de esta ráfaga: máximo de reservas), si cabe antes
+  if (ctx.anularReleidas > releidas && objetivo - ctx.ahora() > 30_000) await anularPendientes(ctx, objetivo.getTime());
+  return g;
+}
+
+// ---------------------------------------------------------------- volea (bot/volea.js)
+
+const AYUDAS = { marcar, marcarDudosa, marcarReservada, refrescarSeguro, anularUna, MOTIVOS_RAFAGA };
+
+/** La volea solo va en la apertura principal con antelación en días (22:00 de la víspera): la única comprobada.
+ *  Las otras (00:00, no lectivos, día a día, ajuste a mano, antelación en horas) siguen con la ráfaga de siempre. */
+function esAperturaPrincipal(s, reglas, ajuste, T) {
+  const a = P.aperturasDe(s, reglas, ajuste);
+  return a.origen === 'dias' && a.lista[0]?.getTime() === T;
+}
+
+/** La volea, sin que un fallo suyo pare la pasada: si algo se rompe, lo que quede pendiente va por el camino de siempre.
+ *  Lo que pudo entrar (un «sí» o una respuesta que no llegó) queda por confirmar: la ráfaga mira la lista antes. */
+async function voleaSegura(ctx, lista, T) {
+  try {
+    return await volea(ctx, lista, T, AYUDAS);
+  } catch (err) {
+    ctx.estado.ultimaEjecucion.voleaError ||= P.limpiarTexto(err?.message || String(err), 200);
+    ctx.log(`[volea] fallo: ${err?.message || err}; sigue el modo de siempre`);
+    for (const s of lista) {
+      const e = ctx.estado.solicitudes[s.id];
+      const v = e?.volea;
+      if (!e || P.FINALES.has(e.estado) || e.dudosa || !v || !(v.ok.length || v.dudas.length)) continue;
+      const c = v.ok[0] ?? v.dudas[0];
+      const nombre = ctx.estado.catalogo.aulas.find((a) => String(a.codigo) === String(c))?.nombre || String(c);
+      marcarDudosa(ctx, e, { codigo: c, nombre }, v.ok.length ? 'aceptada' : 'sin_respuesta', 'El Aulario pudo aceptar la reserva; se comprobará en tu lista');
+    }
+    return lista.filter((s) => !P.FINALES.has(ctx.estado.solicitudes[s.id]?.estado));
+  }
+}
+
+async function limpiarDuplicadasSeguro(ctx) {
+  try {
+    await limpiarDuplicadas(ctx, AYUDAS);
+  } catch (err) {
+    ctx.log(`[volea] no se pudieron revisar las reservas de más: ${err?.message || err}`);
   }
 }
 
@@ -1027,9 +1214,11 @@ async function releerDatos(ctx) {
     /* sin red o sin git: lo de antes */
   }
   const avisos = [];
+  const leidoEn = ctx.ahora().getTime();
   const p = await leer(ctx.ruta('perfil'), avisos);
   const d = await leer(ctx.ruta('solicitudes'), avisos);
   if (avisos.length || !p || !d) return [];
+  ctx.datosEn = leidoEn;
   if (normalizarPerfil(p).pausado) {
     ctx.log('La app pausó el bot mientras esperaba: no se reserva nada más en esta pasada.');
     ctx.pausadaDurante = true;
@@ -1059,20 +1248,28 @@ async function releerDatos(ctx) {
 /** ¿Le hace falta a esta solicitud un intento de verdad en la ráfaga? (una dudosa solo relee la lista) */
 const necesitaTurno = (e) => !!e && !P.FINALES.has(e.estado) && !e.dudosa;
 
-/** Justo después de una apertura: reintenta unas cuantas veces seguidas. */
-async function rafaga(ctx, lista, hasta) {
+/** Justo después de una apertura: reintenta unas cuantas veces seguidas. `apertura` (ms): tras una volea, su hora
+ *  (las prórrogas cuentan desde ella, y las esperas son largas: el Aulario puede ir atascado). */
+async function rafaga(ctx, lista, hasta, apertura = null) {
   let quedan = lista.slice();
   const tope = Math.min(ctx.intentos + MAX_INTENTOS_RAFAGA * Math.max(1, lista.length), MAX_INTENTOS_TOTAL);
-  const inicio = ctx.ahora().getTime();
+  const inicio = apertura ?? ctx.ahora().getTime();
+  const trasVolea = apertura != null;
   // Si el Aulario va tan saturado que aún no ha contestado nada, se sigue unos minutos más
   const sinRespuesta = new Set(lista.map((s) => s.id));
   const cerrados = new Set(); // días que en esta ráfaga el Aulario aún «no dejaba» (siguen en la prórroga aunque fallen)
+  // Tras una volea, los días que ella vio sin abrir siguen en la prórroga aunque la 1.ª vuelta no tenga respuesta
+  if (trasVolea) for (const s of lista) if (MOTIVOS_SIN_ABRIR.has(ctx.estado.solicitudes[s.id]?.motivo)) cerrados.add(s.id);
   while (quedan.length && !ctx.contrasenaMal && ctx.intentos < tope) {
     const siguen = [];
     for (const s of quedan) {
       // Con otros días que aún necesitan su intento, nadie acapara el turno (esperas cortas y se cede tras una «ocupada»)
       const otros = quedan.some((x) => x !== s && necesitaTurno(ctx.estado.solicitudes[x.id]));
-      const op = otros ? { esperaMs: ESPERA_RESERVA_COMPARTIDA_MS, red: RED_COMPARTIDA, cederEn: ctx.ahora().getTime() + TURNO_COMPARTIDO_MS } : { red: RED_RAFAGA };
+      const op = trasVolea
+        ? { esperaMs: ESPERA_RESERVA_VOLEA_MS, red: RED_VOLEA, cederEn: otros ? ctx.ahora().getTime() + TURNO_COMPARTIDO_MS : undefined }
+        : otros
+          ? { esperaMs: ESPERA_RESERVA_COMPARTIDA_MS, red: RED_COMPARTIDA, cederEn: ctx.ahora().getTime() + TURNO_COMPARTIDO_MS }
+          : { red: RED_RAFAGA };
       const e = await intentarSeguro(ctx, s, op);
       if (e.motivo !== 'red') sinRespuesta.delete(s.id);
       if (e.estado !== 'reservada' && MOTIVOS_RAFAGA.has(e.motivo)) siguen.push(s);
@@ -1145,7 +1342,8 @@ function mensajesDeCambios(previo, estado, doc, { avisarCuenta = true } = {}) {
     }
   }
   for (const a of estado.anuladas) {
-    if (a.ok && a.descripcion && !previo.anuladas.some((x) => x.id === a.id)) out.push(`🗑️ Anulada: ${a.descripcion}`);
+    // Las reservas de más de una volea tienen su propio aviso (ctx.mensajes)
+    if (a.ok && a.descripcion && a.motivo !== 'duplicada' && !previo.anuladas.some((x) => x.id === a.id)) out.push(`🗑️ Anulada: ${a.descripcion}`);
   }
   // Cada contraseña rechazada, una vez (también la nueva que se guardó tras otra rechazada)
   const otraPeticion = (estado.credenciales?.peticion || null) !== (previo.credenciales?.peticion || null);
@@ -1195,7 +1393,7 @@ async function main(argv) {
     const fuente = opt['perfil-inicio'] ? path.resolve(opt['perfil-inicio']) : path.join(datos, ARCHIVOS.perfil);
     const inicio = normalizarPerfil(await leer(fuente, []));
     const marca = comprobacionDeLaEjecucion(inicio, normalizarEstado(await leer(path.join(datos, ARCHIVOS.estado), [])));
-    const espera = await planificar({ datos, evento, horasBot: process.env.HORAS_BOT ?? null, comprobarAntes: marca });
+    const espera = await planificar({ datos, evento, horasBot: process.env.HORAS_BOT ?? null, comprobarAntes: marca, volea: process.env.CABINA_VOLEA !== '0' });
     console.log(`Espera hasta la apertura: ${espera} s`);
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `espera=${espera}\ncomprobar=${marca}\n`);
     return;
@@ -1222,6 +1420,7 @@ async function main(argv) {
       horasBot: process.env.HORAS_BOT ?? null,
       comprobarAntes: process.env.COMPROBAR_ANTES ?? null,
       actualizarDatos: enGitHub && process.env.GITHUB_REF_NAME ? () => traerDatos(datos, process.env.GITHUB_REF_NAME) : undefined,
+      volea: process.env.CABINA_VOLEA !== '0', // CABINA_VOLEA=0: sin volea (lo mismo que "volea": false en el perfil)
     });
     const u = estado.ultimaEjecucion;
     console.log(`Resultado: ${u.resultado}${u.error ? ` — ${u.error}` : ''}`);

@@ -28,6 +28,8 @@ export async function aularioFalso({
   usuario = 'lucia',
   contrasena = 'buena',
   reservas = [],
+  sinServidor = false, // sin HTTP: solo `procesar` (la red virtual de las pruebas de la volea lo llama en tiempo virtual)
+  maxNumero = 2, // máximo de reservas por día que dicen sus normas (MaximoNumeroReservaAlumnos)
 } = {}) {
   const st = {
     llamadas: {},
@@ -51,12 +53,21 @@ export async function aularioFalso({
     ajenasProgramadas: [], // { cuando (ISO), aula, fecha, desde, hasta }: otra persona la reserva a esa hora si sigue libre
     caidoHasta: null, // ISO: hasta entonces la búsqueda responde HTTP 502 (Aulario saturado al abrir)
     maxReservas: 0, // con tantas reservas tuyas, reservar dice «máximo de reservas» (0 = sin máximo)
+    // Para la volea (todo apagado por defecto):
+    antesDeAbrir: 'no', // reservar un día aún no abierto: 'no' (sin más), 'aviso' (con el texto de avisoNoAbierto) o 'acepta'
+    textoOcupada: '', // texto que acompaña a un «no» por cabina ocupada
+    maxDia: 0, // con tantas reservas tuyas ese día, «máximo de reservas por día» (0 = sin máximo)
+    duplicarProximas: 0, // las siguientes N reservas de una cabina que ya es tuya a esa hora entran otra vez (carrera)
+    restringidas: new Map(), // código de cabina → texto: esa cabina no se puede reservar
+    registro: [], // { cuando, accion, aula, r }: lo que el Aulario atendió, con su hora
+    retrasoAperturaMs: 0, // el plazo se abre esto después de su hora (con su reloj en hora)
+    contrasenaReserva: null, // si no es null, la contraseña que acepta al reservar (otra que la del login)
   };
   const contar = (k) => (st.llamadas[k] = (st.llamadas[k] || 0) + 1);
   const abierto = (iso, desde = '00:00') =>
     horasVista > 0
       ? P.instanteMadrid(iso, desde).getTime() - horasVista * 3600e3 <= ahora().getTime()
-      : iso <= P.sumarDias(P.fechaMadrid(new Date(ahora().getTime() + adelantoMin * 60000)), diasVistaReal);
+      : iso <= P.sumarDias(P.fechaMadrid(new Date(ahora().getTime() - (st.retrasoAperturaMs || 0) + adelantoMin * 60000)), diasVistaReal);
   const libre = (codigo, fecha, desde, hasta) =>
     !st.reservas.some((r) => r.aula === codigo && r.fecha === fecha && P.aMin(r.desde) < P.aMin(hasta) && P.aMin(r.hasta) > P.aMin(desde));
 
@@ -68,8 +79,17 @@ export async function aularioFalso({
     }
   };
 
+  const apuntar = (accion, aula, r) => st.registro.push({ cuando: ahora().toISOString(), accion, aula, r });
   const responder = (d) => {
     ajenasALaHora();
+    if (d.fichero === '__ajena') {
+      // Otra persona (u otro bot) reserva esa cabina si ya se puede y está libre
+      // (`propia`: la hace ella a mano desde la app oficial)
+      const ok = abierto(d.fecha, d.desde) && libre(d.aula, d.fecha, d.desde, d.hasta);
+      if (ok) st.reservas.push({ propia: !!d.propia, id: String(st.siguienteId++), aula: d.aula, fecha: d.fecha, desde: d.desde, hasta: d.hasta });
+      apuntar(d.propia ? 'a_mano' : 'ajena', d.aula, ok ? 'ok' : 'no');
+      return { ok };
+    }
     if (d.fichero === 'selcentro.php') {
       return {
         Centros: [
@@ -92,7 +112,7 @@ export async function aularioFalso({
             DiasVistaReservaAlumnos: horasVista > 0 ? 0 : diasVista,
             HorasVistaReservaAlumnos: horasVista,
             MaximoTiempoReservaAlumnos: 240,
-            MaximoNumeroReservaAlumnos: 2,
+            MaximoNumeroReservaAlumnos: maxNumero,
             BloqueadoReservaAlumnos: 0,
             BloqueadoHoyReservaAlumnos: 0,
             ConfiguracionIndepentienteNoLectivos: diasVistaNL ? 1 : 0,
@@ -119,15 +139,30 @@ export async function aularioFalso({
       return { Aulas_Disponibles: filas, ...(st.avisoBusqueda ? { avisoEstado: st.avisoBusqueda } : {}) };
     }
     if (d.fichero === 'addpre.php' && d.accion === 'reservarDisponibilidad') {
-      if (d.contrasena !== contrasena) return { PasswordOK: { Clave: 0 } };
+      if (d.contrasena !== (st.contrasenaReserva ?? contrasena)) return { PasswordOK: { Clave: 0 } };
       const fecha = aIso(d.datetimepicker1);
       const [desde, hasta] = [d.datetimepicker2, d.datetimepicker3];
-      if (st.robar.delete(d.Codigo_Aula)) st.reservas.push({ propia: false, id: String(st.siguienteId++), aula: d.Codigo_Aula, fecha, desde, hasta });
-      if (st.avisoReserva) return { PasswordOK: { Clave: 4242 }, sigue_disponible: false, avisoEstado: st.avisoReserva };
-      if (st.maxReservas && st.reservas.filter((r) => r.propia).length >= st.maxReservas) {
-        return { PasswordOK: { Clave: 4242 }, sigue_disponible: false, avisoEstado: 'Ha superado el número máximo de reservas' };
+      if (st.fallosReserva[0] === 'rechazo-502') {
+        // Un proxy saturado la rechaza sin pasarla al Aulario
+        st.fallosReserva.shift();
+        apuntar('reservar', d.Codigo_Aula, 'rechazo-502');
+        return { __http: 502 };
       }
-      if (!abierto(fecha, desde) || !libre(d.Codigo_Aula, fecha, desde, hasta)) return { PasswordOK: { Clave: 4242 }, sigue_disponible: false };
+      if (st.robar.delete(d.Codigo_Aula)) st.reservas.push({ propia: false, id: String(st.siguienteId++), aula: d.Codigo_Aula, fecha, desde, hasta });
+      const no = (r, texto = '') => {
+        apuntar('reservar', d.Codigo_Aula, r);
+        return { PasswordOK: { Clave: 4242 }, sigue_disponible: false, ...(texto ? { avisoEstado: texto } : {}) };
+      };
+      if (st.avisoReserva) return no('aviso', st.avisoReserva);
+      if (st.maxReservas && st.reservas.filter((r) => r.propia).length >= st.maxReservas) return no('limite', 'Ha superado el número máximo de reservas');
+      if (st.restringidas.has(d.Codigo_Aula)) return no('restringida', st.restringidas.get(d.Codigo_Aula));
+      if (!abierto(fecha, desde) && st.antesDeAbrir !== 'acepta') return no('aun_no', st.antesDeAbrir === 'aviso' ? avisoNoAbierto : '');
+      if (st.maxDia && st.reservas.filter((r) => r.propia && r.fecha === fecha).length >= st.maxDia) return no('limite', 'Ha superado el número máximo de reservas por día');
+      const mia = st.reservas.find((r) => r.propia && r.aula === d.Codigo_Aula && r.fecha === fecha && r.desde === desde && r.hasta === hasta);
+      const carrera = mia && st.duplicarProximas > 0;
+      if (carrera) st.duplicarProximas--;
+      if (!carrera && !libre(d.Codigo_Aula, fecha, desde, hasta)) return no('ocupada', st.textoOcupada);
+      apuntar('reservar', d.Codigo_Aula, carrera ? 'ok-duplicada' : 'ok');
       const fallo = st.fallosReserva.shift();
       if (fallo === 'ok-sin-lista') return { PasswordOK: { Clave: 4242 }, sigue_disponible: true }; // dice que sí pero no la guarda
       if (fallo === 'commit-tardio' || fallo === 'tardio-aun-no') {
@@ -175,6 +210,12 @@ export async function aularioFalso({
     };
   };
 
+  const procesar = (fichero, datos) => {
+    contar(datos.accion ? `${fichero}:${datos.accion}` : fichero);
+    return responder({ ...datos, fichero });
+  };
+  if (sinServidor) return { st, procesar, base: 'http://aulario.virtual/appaulario/app/model/', cerrar: async () => {} };
+
   const servidor = createServer(async (req, res) => {
     let cuerpo = '';
     for await (const trozo of req) cuerpo += trozo;
@@ -203,5 +244,5 @@ export async function aularioFalso({
       servidor.close(ok);
       servidor.closeAllConnections();
     });
-  return { st, base: `http://127.0.0.1:${port}/`, cerrar };
+  return { st, base: `http://127.0.0.1:${port}/`, cerrar, procesar };
 }

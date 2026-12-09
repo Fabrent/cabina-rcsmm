@@ -17,8 +17,20 @@ aunque tengas el móvil apagado.
 
 - **Repositorio público `cabina-rcsmm`** (este): la app y el código del bot. No contiene datos de nadie.
 - **Un repositorio privado por persona** (su «espacio»): lo que pide, el estado de sus reservas y, como *secreto* cifrado de GitHub, su usuario y contraseña del Aulario.
-- El bot mira las normas del Aulario (p. ej. «7 días de antelación»), se pone en marcha unos minutos antes de que se abra el plazo (en el RCSMM, a las 22:00 de la víspera, hora de Madrid: el lunes a las 22:00 se abre el martes de la semana siguiente), lo intenta cada pocos segundos durante un minuto y, si no lo consigue, repite a las 08:52, 14:52 y 20:52 por si alguien anula. Si a las 22:00 el Aulario aún no deja (o no enseña cabinas), sigue mirando cada 30 s hasta las 22:10, y si tampoco, lo prueba a las 00:00. Para que la apertura no dependa de que GitHub lance a tiempo su pasada programada, monta el [despertador](#5-despertador-para-las-2200-muy-recomendado) (paso 5).
+- El bot mira las normas del Aulario (p. ej. «7 días de antelación»), se pone en marcha unos minutos antes de que se abra el plazo (en el RCSMM, a las 22:00 de la víspera, hora de Madrid: el lunes a las 22:00 se abre el martes de la semana siguiente), dispara **en el instante exacto de la apertura** ([la volea](#la-apertura-de-las-2200-la-volea)), sigue intentándolo unos dos minutos y, si no lo consigue, repite a las 08:52, 14:52 y 20:52 por si alguien anula. Si a las 22:00 el Aulario aún no deja (o no enseña cabinas), sigue mirando cada 30 s hasta las 22:10, y si tampoco, lo prueba a las 00:00. Para que la apertura no dependa de que GitHub lance a tiempo su pasada programada, monta el [despertador](#5-despertador-para-las-2200-muy-recomendado) (paso 5).
 - Respeta el **máximo de reservas** del conservatorio (por día y en total): la app avisa al programar si lo pedido pasa del máximo, y lo que no quepa solo se consigue si se libera hueco.
+
+### La apertura de las 22:00 («la volea»)
+
+A las 22:00 hay mucha gente (y otros bots) pidiendo a la vez y las cabinas vuelan en el primer segundo. Por eso, en la apertura de cada día:
+
+- El bot espera despierto desde 2 minutos antes y mide la hora del Aulario con sus propias respuestas: dispara a las 22:00 **del Aulario**, aunque su reloj no vaya igual que el de GitHub. Si a esa hora el Aulario va tan atascado que no deja entrar, lo sigue intentando hasta un minuto después de abrir; si ni así, te avisa para que mires tú.
+- La reserva de tu 1.ª cabina sale para llegar justo al abrirse, con un par de intentos que llegan unas décimas antes por si abre un pelo antes (antes de hora el Aulario los rechaza sin más). Si 6 segundos antes el Aulario ya enseña cabinas libres, prueba una reserva en ese momento (y, si no entra, lo de las 22:00 sigue igual). Si el Aulario va lento, pide también la siguiente cabina de tu lista, sin pasarse nunca del máximo de reservas del día.
+- Si entran dos para la misma franja, se queda con la mejor (la de más arriba en tu lista) y anula la otra en el momento. Solo anula las que sabe seguro que hizo él: no toca las que hayas hecho tú en la app oficial ni las que no sabe de quién son (p. ej. si el Aulario no contestó); de esas te avisa para que anules tú la que sobre. Si el Aulario no le confirma una anulación, te lo dice y lo mira otra vez en la siguiente pasada.
+- Con tope: como mucho 10 peticiones por segundo y 140 en toda la apertura. Si el Aulario frena (responde 403 o 429), el bot se calla unos segundos (o lo que pida el Aulario, hasta un minuto) antes de volver a intentarlo, para no alargar el bloqueo; si solo frena las búsquedas, deja de buscar y las reservas siguen.
+- Lo que no se resuelva así (p. ej. si el Aulario no contesta) sigue por el camino de siempre: intentos cada pocos segundos hasta unos 2,5 minutos después de abrir.
+- En la pestaña *Actions*, las líneas `[volea]` cuentan disparo a disparo qué pasó; `datos/estado.json` guarda el resumen de las 2 últimas aperturas (`aperturas`) y el desfase medido del reloj del Aulario (`aulario.desfase`).
+- **Para volver al modo anterior**: en el repositorio privado, en `datos/perfil.json`, añade `"volea": false,` debajo de la primera línea (`{`), como en el paso 5.4.
 
 ---
 
@@ -128,7 +140,7 @@ Cuando caduque el token, crea otro y cámbialo en las dos tareas.
 - **Datos**: lo que pide cada persona, sus reservas y su nombre de pila están solo en su repositorio privado. El bot se niega a funcionar si el repositorio deja de ser privado.
 - **Conexiones**: la app solo habla con `api.github.com` (y con `ntfy.sh` si activas avisos). El bot solo habla con el Aulario (`informaticacentros.com`) y con `ntfy.sh` si hay avisos. No hay servidor propio ni analítica.
 - **GitHub Pages comparte origen** entre todas las webs de tu cuenta (`TU_USUARIO.github.io`): no publiques en ella páginas con código de terceros, porque podrían leer los tokens guardados en el navegador.
-- **Uso responsable**: el bot hace lo mismo que la app oficial, unas pocas veces al día, y solo reserva lo que pides dentro de las normas del centro (duración máxima, antelación). Anula lo que no vayas a usar para que lo aproveche otra persona.
+- **Uso responsable**: el bot hace lo mismo que la app oficial, unas pocas veces al día (en la apertura, una ráfaga corta y con tope: [la volea](#la-apertura-de-las-2200-la-volea)), y solo reserva lo que pides dentro de las normas del centro (duración máxima, antelación). Si consigue dos cabinas para la misma franja, anula al momento la que sobra. Anula lo que no vayas a usar para que lo aproveche otra persona.
 
 ### Independencia total
 
@@ -183,7 +195,7 @@ python3 herramientas/iconos.py # vuelve a generar los iconos
 | `index.html`, `app.js`, `app.css`, `sw.js`, `manifest.webmanifest` | La app (sin dependencias ni compilación) |
 | `github.js`, `sello.js` | Acceso al repositorio privado y cifrado de la contraseña |
 | `lib/plan.js` | Lógica compartida app ↔ bot: horas de Madrid, apertura, validación, elección de cabina |
-| `bot/` | El bot: `aulario.js` (cliente del Aulario), `main.js` (qué hacer en cada pasada), `avisos.js` (ntfy) |
+| `bot/` | El bot: `aulario.js` (cliente del Aulario), `main.js` (qué hacer en cada pasada), `volea.js` (la apertura de las 22:00), `avisos.js` (ntfy) |
 | `plantilla-datos/reservar.yml` | El flujo de GitHub Actions que va en cada repositorio privado |
 | `terceros/` | libsodium.js 0.8.4 (licencia ISC) para el cifrado |
 | `pruebas/` | Pruebas automáticas |
