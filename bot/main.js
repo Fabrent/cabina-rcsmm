@@ -330,9 +330,14 @@ export async function ejecutar({
     log(`✖ ${resumen.error}`);
     // Murió antes de disparar con una apertura encima: sin esto nadie se enteraría (la solicitud sigue «pendiente»)
     const sinEntrar = (ctx.aperturaSinEntrar || []).filter((s) => !P.FINALES.has(estado.solicitudes[s.id]?.estado));
-    if (sinEntrar.length) {
+    // (una vez por apertura y franjas: si la pasada siguiente también falla, no se repite)
+    const marca = sinEntrar.length ? `${new Date(ctx.aperturaSinEntrarT).toISOString()}|${sinEntrar.map((s) => s.id).sort().join(',')}` : '';
+    if (sinEntrar.length && estado.aulario?.sinEntrarAvisado !== marca) {
       const franjas = [...new Set(sinEntrar.map((s) => `${P.fechaCorta(s.fecha)} ${s.desde}–${s.hasta}`))].join(', ');
-      ctx.mensajes.push(`⚠️ El Aulario no me dejó entrar a tiempo para la apertura (${franjas}): ${e instanceof ErrorAulario && e.motivo === 'red' ? 'no contestaba' : 'dio un error'}. Si puedes, mira tú en la app oficial; lo intento otra vez en la siguiente pasada.`);
+      const como = e instanceof ErrorAulario && e.motivo === 'red' ? 'no contestaba' : 'dio un error';
+      const que = ctx.entro ? `Entré en el Aulario, pero falló justo antes de la apertura (${franjas}): ${como}` : `El Aulario no me dejó entrar a tiempo para la apertura (${franjas}): ${como}`;
+      ctx.mensajes.push(`⚠️ ${que}. Si puedes, mira tú en la app oficial; lo intento otra vez en la siguiente pasada.`);
+      estado.aulario = { ...(estado.aulario || {}), sinEntrarAvisado: marca };
     }
   } finally {
     resumen.fin = ahora().toISOString();
@@ -426,25 +431,69 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   cli.ahoraMs = () => ctx.ahora().getTime();
   cli.observar = (m) => {
     if (!m?.fecha) return;
-    ctx.muestras.push({ t0: m.t0, t1: m.t1, fecha: m.fecha, post: !!m.fichero });
+    ctx.muestras.push({ t0: m.t0, t1: m.t1, fecha: m.fecha, post: !!m.fichero, ...(m.status === 403 || m.status === 429 ? { frenada: m.status } : {}) });
     if (ctx.muestras.length > 40) ctx.muestras.shift();
   };
   // Con una apertura encima (volea), entrar no puede comerse la apertura: una sola espera larga por petición (como
-  // RED_VOLEA) y, si el Aulario no contesta, se reintenta hasta T + TARDE_MS en vez de dar la pasada por perdida
+  // RED_VOLEA) y, si el Aulario no contesta, se reintenta hasta T + TARDE_MS en vez de dar la pasada por perdida.
+  // Pasado ese rato (p. ej. la pasada arrancó tarde), se entra como siempre: 3 intentos (un fallo suelto no la tira)
   const cercaEntrar = primeraApertura(antes.inminentes);
-  const opEntrar = ctx.volea && cercaEntrar ? { intentos: 1, timeoutMs: 60_000 } : {};
+  const enVentana = () => !!(ctx.volea && cercaEntrar) && ctx.ahora().getTime() + 2_000 < cercaEntrar + VOLEA.TARDE_MS;
+  // Cada petición para entrar espera hasta 60 s (un Aulario lento contesta tarde, pero contesta). Pasada la ventana (p. ej.
+  // la pasada arrancó tarde) y con la apertura encima, dos intentos de 60 s (un fallo suelto no la tira); sin volea, como siempre
+  const opEntrar = () => (enVentana() ? { intentos: 1, timeoutMs: 60_000 } : ctx.volea && cercaEntrar ? { intentos: 2, timeoutMs: 60_000 } : {});
+  // El login no se duplica (no se sabe si una 2.ª sesión tira la 1.ª): si sale con tiempo de sobra, no espera más allá de
+  // T − 10 s (si se quedó colgado, el siguiente aún llega a la volea), salvo que el Aulario ya haya tardado 5 s o más en
+  // contestar en esta pasada: va lento pero contesta, y cortarlo solo repetiría la espera (y le sumaría cola)
+  const opLogin = () => {
+    const op = opEntrar();
+    const hastaT = cercaEntrar - 10_000 - ctx.ahora().getTime();
+    if (!enVentana() || hastaT < 20_000) return op;
+    const tardo = Math.max(0, ...ctx.muestras.filter((m) => m.post && !m.frenada).map((m) => m.t1 - m.t0));
+    return tardo >= 5_000 ? op : { ...op, timeoutMs: Math.min(60_000, hastaT) };
+  };
+  // La lista de centros (selcentro.php, sin sesión) que a T − 8 s aún no contestó no se corta (si va lenta, aún puede
+  // llegar): se pide otra vez a la vez y vale la primera que conteste bien (si la 1.ª se quedó colgada, la nueva aún llega)
+  const centroConRelevo = async () => {
+    const tRelevo = cercaEntrar - 8_000;
+    const p1 = cli.buscarCentro(centroPreferido, opEntrar());
+    if (!enVentana() || tRelevo - ctx.ahora().getTime() < 5_000) return p1;
+    let hecho = null;
+    const r1 = p1.then(
+      (v) => (hecho = { v }),
+      (e) => (hecho = { e }),
+    );
+    while (!hecho && ctx.ahora().getTime() < tRelevo) await Promise.race([r1, ctx.dormir(Math.min(1_000, tRelevo - ctx.ahora().getTime()))]);
+    if (hecho) {
+      if ('e' in hecho) throw hecho.e;
+      return hecho.v;
+    }
+    // (si aún espera el freno de un 403/429, no está colgada: otra a la vez esperaría lo mismo y saldrían las dos juntas)
+    if ((cli.frenadoHasta?.() ?? 0) > ctx.ahora().getTime()) return p1;
+    log('El Aulario aún no contesta para entrar; lo pido otra vez sin cortar lo de antes');
+    try {
+      return await Promise.any([p1, cli.buscarCentro(centroPreferido, opEntrar())]);
+    } catch (agg) {
+      throw agg.errors.find((x) => !(x instanceof ErrorAulario) || x.motivo !== 'red') || agg.errors[1];
+    }
+  };
   ctx.aperturaSinEntrar = ctx.volea && cercaEntrar && !perfil.pausado ? antes.inminentes.map((x) => x.s) : null; // si muere antes de disparar, se le dice
+  ctx.aperturaSinEntrarT = cercaEntrar;
   try {
-    for (;;) {
+    for (let fallos = 0; ; fallos++) {
       try {
-        if (!cli.centro) await cli.buscarCentro(centroPreferido, opEntrar);
-        await cli.login(usuario, contrasena, opEntrar);
+        if (!cli.centro) await centroConRelevo();
+        await cli.login(usuario, contrasena, opLogin());
         break;
       } catch (e2) {
-        const seguir = ctx.volea && cercaEntrar && e2 instanceof ErrorAulario && e2.motivo === 'red' && ctx.ahora().getTime() + 2_000 < cercaEntrar + VOLEA.TARDE_MS;
-        if (!seguir) throw e2;
-        log(`No se pudo entrar en el Aulario (${e2.message}); lo intento otra vez`);
-        await ctx.dormir(2_000);
+        // (también un 403/429 de un limitador: el cliente ya espera su freno antes de la siguiente)
+        const frenada = e2 instanceof ErrorAulario && (e2.status === 403 || e2.status === 429);
+        if (!(enVentana() && e2 instanceof ErrorAulario && (e2.motivo === 'red' || frenada))) throw e2;
+        // Sin martillear: lejos de la hora, cada vez más espaciado (2, 4, 8 s, sin pasar de T − 15 s); luego, cada 2 s
+        const falta = cercaEntrar - 15_000 - ctx.ahora().getTime();
+        const pausa = falta > 0 ? Math.max(2_000, Math.min(2_000 * 2 ** Math.min(fallos, 2), falta)) : 2_000;
+        log(`No se pudo entrar en el Aulario (${e2.message}); lo intento otra vez en ${Math.round(pausa / 1000)} s`);
+        await ctx.dormir(pausa);
       }
     }
   } catch (e) {
@@ -458,6 +507,7 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   }
   enmascarar(cli.sesion.clave);
   enmascarar(cli.sesion.pass);
+  ctx.entro = true; // (para el aviso si luego muere antes de disparar: entró, pero el Aulario falló después)
   estado.centro = { nombre: cli.centro.nombre };
 
   // 4) Normas del conservatorio
@@ -466,6 +516,7 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   const cerca = primeraApertura(antes.inminentes);
   const redAntes = ctx.volea ? redHasta(ctx, cerca, VOLEA.ANTES_MS + 1_000) : undefined;
   let cfg;
+  let reentradas = 0;
   for (let vez = 0; ; vez++) {
     try {
       cfg = await cli.cargarConfig(vez && ctx.volea ? redHasta(ctx, cerca, VOLEA.ANTES_MS + 1_000) : redAntes);
@@ -474,6 +525,22 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
       const planB = ctx.volea && cerca && previo.reglas && e instanceof ErrorAulario;
       // Sin sesión ('{}'): una vez más (si de verdad no hubiera sesión, los disparos darían «dudosas» que no son)
       if (planB && e.motivo === 'sesion' && !vez) continue;
+      // …y si sigue y aún queda rato hasta la apertura, se vuelve a entrar (sesión nueva) tras una pausa: un «{}» de unos
+      // segundos no puede tirar la pasada minutos antes de abrir (si no vuelve a entrar, sigue la sesión de antes)
+      if (planB && e.motivo === 'sesion' && reentradas < 8 && cerca - ctx.ahora().getTime() > 35_000) {
+        reentradas++;
+        log(`El Aulario no devolvió las normas (${e.message}); entro otra vez en 10 s`);
+        await ctx.dormir(10_000);
+        try {
+          await cli.login(usuario, contrasena, { intentos: 1, timeoutMs: Math.max(1_000, Math.min(20_000, cerca - 25_000 - ctx.ahora().getTime())) });
+          enmascarar(cli.sesion.clave);
+          enmascarar(cli.sesion.pass);
+        } catch (e3) {
+          if (!(e3 instanceof ErrorAulario)) throw e3;
+          log(`No se pudo volver a entrar (${e3.message}); sigo con la sesión de antes`);
+        }
+        continue;
+      }
       // Sin respuesta, un 403/429 (el cliente ya se calla lo que toca) o un texto de error del PHP: las de la última vez
       if (!(planB && ['red', 'http', 'formato'].includes(e.motivo))) throw e;
       ctx.log(`No se pudieron leer las normas del Aulario (${e.message}); sigo con las de la última vez`);
