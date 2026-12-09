@@ -1,5 +1,6 @@
-// volea, 5.ª tanda (b): entrar con solo el login lento y con el relevo de la lista de centros (hallazgos de la revisión
-// final). Mismo banco que pruebas/volea-r5.test.js (tiempo, red y Aulario virtuales, sin sockets).
+// volea, 5.ª tanda (b): entrar con solo el login lento, con el relevo de la lista de centros, sin cortar por un fallo de
+// conexión al momento y con la última espera de la ventana más larga (hallazgos de las revisiones finales). Mismo banco
+// que pruebas/volea-r5.test.js (tiempo, red y Aulario virtuales, sin sockets).
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -26,7 +27,7 @@ const REGLAS = { diasVista: 7, horasVista: 0, maxTiempo: 240, minTiempo: 0, minu
 const PREVIO = { credenciales: { estado: 'ok' }, reglas: REGLAS, reservasActualizado: '2026-12-09T20:00:00Z', catalogo: { actualizado: '2026-12-09T20:00:00Z', aulas: CATALOGO } };
 const sol = { id: 'aaa111', fecha: FECHA, desde: '18:00', hasta: '20:00', cabinas: [{ codigo: '101' }, { codigo: '102' }], alternativa: 'cualquiera' };
 
-async function pasada({ T, inicio, estado, falso, loginMs, envolverFetch = null }) {
+async function pasada({ T, inicio, estado, falso, loginMs, envolverFetch = null, red = {} }) {
   const dir = await mkdtemp(path.join(tmpdir(), 'cabina-r5b-'));
   limpiar.push(() => rm(dir, { recursive: true, force: true }));
   const datos = path.join(dir, 'datos');
@@ -39,7 +40,7 @@ async function pasada({ T, inicio, estado, falso, loginMs, envolverFetch = null 
   aul.st.maxDia = 3;
   const rival = (ms, aula) => ({ t: T + ms, aula, fecha: FECHA, desde: '18:00', hasta: '20:00' });
   const proceso = (d, srv, f) => (f === 'login.php' && srv >= T - 150_000 && srv < T + 60_000 ? loginMs : 150);
-  const net = redVirtual(rv, aul, { trabajadores: 60, proceso, rivales: [rival(700, '101'), rival(900, '102'), rival(20_000, '103'), rival(40_000, '201')] });
+  const net = redVirtual(rv, aul, { trabajadores: 60, proceso, rivales: [rival(700, '101'), rival(900, '102'), rival(20_000, '103'), rival(40_000, '201')], ...red });
   const logs = [];
   const est = await rv.conducir(
     ejecutar({
@@ -70,6 +71,34 @@ describe('volea: 5.ª tanda (b), entrar con solo el login lento y relevo de la l
   test('E13 GitHub arranca la pasada a T−50 s y solo el login tarda 45 s: no lo corta y reserva la 1.ª a su hora', async () => {
     const T = Date.parse('2026-12-09T21:00:00Z');
     const { est, logs } = await pasada({ T, inicio: new Date(T - 50_000).toISOString(), estado: PREVIO, falso: { adelantoMin: 120 }, loginMs: 45_000 });
+    assert.equal(est.solicitudes.aaa111.estado, 'reservada', logs.join('\n'));
+    assert.equal(est.solicitudes.aaa111.aula, 'Cabina 1', logs.join('\n'));
+  });
+  test('E15 la pasada de las 23:53 (T−42 s): la 1.ª lista de centros falla al momento (conexión cortada) y luego solo el login tarda 35 s: un fallo al momento no es un cuelgue, no lo corta (un solo login) y reserva la 1.ª', async () => {
+    const T = Date.parse('2026-12-09T23:00:00Z');
+    const estado = { ...PREVIO, solicitudes: { aaa111: { estado: 'pendiente', motivo: 'fuera_de_plazo', intentos: 1 } } };
+    let cortadas = 0;
+    const envolverFetch = (f, rv) => (url, op = {}) => {
+      if (String(url).split('/').pop() !== 'selcentro.php' || cortadas++) return f(url, op);
+      return new Promise((_, ko) => rv.programar(60, () => ko(Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) }))));
+    };
+    const { est, logs, logins } = await pasada({ T, inicio: new Date(T - 42_000).toISOString(), estado, falso: { adelantoMin: 0 }, loginMs: 35_000, envolverFetch });
+    assert.equal(logins, 1, logs.join('\n'));
+    assert.equal(est.solicitudes.aaa111.estado, 'reservada', logs.join('\n'));
+    assert.equal(est.solicitudes.aaa111.aula, 'Cabina 1', logs.join('\n'));
+  });
+  test('E16 la pasada de las 23:53 (T−42 s) con un Aulario de un solo trabajador y 44 s por petición para entrar: el relevo de la lista de centros se pone en la cola delante del login, que contesta a T+90 s; su espera no acaba a T+62 s (ya sin ventana) y reserva', async () => {
+    const T = Date.parse('2026-12-09T23:00:00Z');
+    const estado = { ...PREVIO, solicitudes: { aaa111: { estado: 'pendiente', motivo: 'fuera_de_plazo', intentos: 1 } } };
+    const proceso = (d, srv, f) => ((f === 'selcentro.php' || f === 'login.php') && srv < T + 120_000 ? 44_000 : 150);
+    const { est, logs } = await pasada({ T, inicio: new Date(T - 42_000).toISOString(), estado, falso: { adelantoMin: 0 }, red: { trabajadores: 1, proceso, rivales: [] } });
+    assert.equal(est.solicitudes.aaa111.estado, 'reservada', logs.join('\n'));
+    assert.equal(est.solicitudes.aaa111.aula, 'Cabina 1', logs.join('\n'));
+  });
+  test('E17 GitHub arranca la pasada a T−1 s y la lista de centros tarda 75 s en contestar: la última petición de la ventana espera hasta 90 s (no muere a T+59 s sin reintentar), entra y reserva', async () => {
+    const T = Date.parse('2026-12-09T21:00:00Z');
+    const proceso = (d, srv, f) => (f === 'selcentro.php' && srv < T + 60_000 ? 75_000 : 150);
+    const { est, logs } = await pasada({ T, inicio: new Date(T - 1_000).toISOString(), estado: PREVIO, falso: { adelantoMin: 120 }, red: { proceso, rivales: [] } });
     assert.equal(est.solicitudes.aaa111.estado, 'reservada', logs.join('\n'));
     assert.equal(est.solicitudes.aaa111.aula, 'Cabina 1', logs.join('\n'));
   });

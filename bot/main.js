@@ -441,11 +441,15 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   const enVentana = () => !!(ctx.volea && cercaEntrar) && ctx.ahora().getTime() + 2_000 < cercaEntrar + VOLEA.TARDE_MS;
   // Cada petición para entrar espera hasta 60 s (un Aulario lento contesta tarde, pero contesta). Pasada la ventana (p. ej.
   // la pasada arrancó tarde) y con la apertura encima, dos intentos de 60 s (un fallo suelto no la tira); sin volea, como siempre
-  const opEntrar = () => (enVentana() ? { intentos: 1, timeoutMs: 60_000 } : ctx.volea && cercaEntrar ? { intentos: 2, timeoutMs: 60_000 } : {});
+  // (una que, con 60 s, acabaría ya fuera de la ventana no tendría otro intento detrás: espera hasta 90 s; esperar no suma
+  //  cola, y cortarla deja la pasada sin entrar con el Aulario lento pero contestando, p. ej. detrás del relevo de selcentro)
+  const espera = () => (ctx.ahora().getTime() + 2_000 + 60_000 >= cercaEntrar + VOLEA.TARDE_MS ? 90_000 : 60_000);
+  const opEntrar = () => (enVentana() ? { intentos: 1, timeoutMs: espera() } : ctx.volea && cercaEntrar ? { intentos: 2, timeoutMs: 60_000 } : {});
   // El login no se duplica (no se sabe si una 2.ª sesión tira la 1.ª). Si sale con tiempo de sobra y en esta pasada algo
-  // para entrar ya se quedó sin respuesta, no espera más allá de T − 10 s (si se vuelve a colgar, el siguiente aún llega a
-  // la volea). Si no se colgó nada antes, o si el Aulario ya tardó 5 s o más en contestar en esta pasada (va lento pero
-  // contesta), espera lo de siempre: cortarlo solo repetiría la espera (y le sumaría cola)
+  // para entrar ya se quedó sin respuesta (15 s o más esperando, y nada: no un fallo de conexión al momento), no espera
+  // más allá de T − 10 s (si se vuelve a colgar, el siguiente aún llega a la volea). Si no se colgó nada antes, o si el
+  // Aulario ya tardó 5 s o más en contestar en esta pasada (va lento pero contesta), espera lo de siempre: cortarlo solo
+  // repetiría la espera (y le sumaría cola)
   let sinRespuesta = false;
   const opLogin = () => {
     const op = opEntrar();
@@ -484,16 +488,22 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   };
   ctx.aperturaSinEntrar = ctx.volea && cercaEntrar && !perfil.pausado ? antes.inminentes.map((x) => x.s) : null; // si muere antes de disparar, se le dice
   ctx.aperturaSinEntrarT = cercaEntrar;
+  // (cuándo sale lo que se pide ahora: el cliente espera antes el freno de un 403/429, si lo hay)
+  const salida = () => Math.max(ctx.ahora().getTime(), cli.frenadoHasta?.() ?? 0);
   try {
     for (let fallos = 0; ; fallos++) {
+      let desde = salida();
       try {
         if (!cli.centro) await centroConRelevo();
+        desde = salida();
         await cli.login(usuario, contrasena, opLogin());
         break;
       } catch (e2) {
         // (también un 403/429 de un limitador: el cliente ya espera su freno antes de la siguiente)
         const frenada = e2 instanceof ErrorAulario && (e2.status === 403 || e2.status === 429);
-        if (e2 instanceof ErrorAulario && e2.motivo === 'red' && !e2.status) sinRespuesta = true;
+        // Sin respuesta de verdad: esperó un buen rato y nada. Un fallo de conexión al momento (DNS, conexión rechazada o
+        // cortada) no es un cuelgue: no hace cortar el login siguiente (si va lento, contesta; cortarlo lo repetiría)
+        if (e2 instanceof ErrorAulario && e2.motivo === 'red' && !e2.status && ctx.ahora().getTime() - desde >= 15_000) sinRespuesta = true;
         if (!(enVentana() && e2 instanceof ErrorAulario && (e2.motivo === 'red' || frenada))) throw e2;
         // Sin martillear: lejos de la hora, cada vez más espaciado (2, 4, 8 s, sin pasar de T − 15 s); luego, cada 2 s
         const falta = cercaEntrar - 15_000 - ctx.ahora().getTime();
