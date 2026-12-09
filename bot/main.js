@@ -442,13 +442,15 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   // Cada petición para entrar espera hasta 60 s (un Aulario lento contesta tarde, pero contesta). Pasada la ventana (p. ej.
   // la pasada arrancó tarde) y con la apertura encima, dos intentos de 60 s (un fallo suelto no la tira); sin volea, como siempre
   const opEntrar = () => (enVentana() ? { intentos: 1, timeoutMs: 60_000 } : ctx.volea && cercaEntrar ? { intentos: 2, timeoutMs: 60_000 } : {});
-  // El login no se duplica (no se sabe si una 2.ª sesión tira la 1.ª): si sale con tiempo de sobra, no espera más allá de
-  // T − 10 s (si se quedó colgado, el siguiente aún llega a la volea), salvo que el Aulario ya haya tardado 5 s o más en
-  // contestar en esta pasada: va lento pero contesta, y cortarlo solo repetiría la espera (y le sumaría cola)
+  // El login no se duplica (no se sabe si una 2.ª sesión tira la 1.ª). Si sale con tiempo de sobra y en esta pasada algo
+  // para entrar ya se quedó sin respuesta, no espera más allá de T − 10 s (si se vuelve a colgar, el siguiente aún llega a
+  // la volea). Si no se colgó nada antes, o si el Aulario ya tardó 5 s o más en contestar en esta pasada (va lento pero
+  // contesta), espera lo de siempre: cortarlo solo repetiría la espera (y le sumaría cola)
+  let sinRespuesta = false;
   const opLogin = () => {
     const op = opEntrar();
     const hastaT = cercaEntrar - 10_000 - ctx.ahora().getTime();
-    if (!enVentana() || hastaT < 20_000) return op;
+    if (!enVentana() || hastaT < 20_000 || !sinRespuesta) return op;
     const tardo = Math.max(0, ...ctx.muestras.filter((m) => m.post && !m.frenada).map((m) => m.t1 - m.t0));
     return tardo >= 5_000 ? op : { ...op, timeoutMs: Math.min(60_000, hastaT) };
   };
@@ -474,7 +476,10 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
     try {
       return await Promise.any([p1, cli.buscarCentro(centroPreferido, opEntrar())]);
     } catch (agg) {
-      throw agg.errors.find((x) => !(x instanceof ErrorAulario) || x.motivo !== 'red') || agg.errors[1];
+      // (una página de error o una lista vacía de la 2.ª no pesa más que la 1.ª sin respuesta: se sigue intentando; un
+      //  403/429 u otro error sí manda)
+      const e = agg.errors;
+      throw e.find((x) => !(x instanceof ErrorAulario) || !['red', 'formato', 'centro'].includes(x.motivo)) || e.find((x) => x.motivo === 'red') || e[1];
     }
   };
   ctx.aperturaSinEntrar = ctx.volea && cercaEntrar && !perfil.pausado ? antes.inminentes.map((x) => x.s) : null; // si muere antes de disparar, se le dice
@@ -488,6 +493,7 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
       } catch (e2) {
         // (también un 403/429 de un limitador: el cliente ya espera su freno antes de la siguiente)
         const frenada = e2 instanceof ErrorAulario && (e2.status === 403 || e2.status === 429);
+        if (e2 instanceof ErrorAulario && e2.motivo === 'red' && !e2.status) sinRespuesta = true;
         if (!(enVentana() && e2 instanceof ErrorAulario && (e2.motivo === 'red' || frenada))) throw e2;
         // Sin martillear: lejos de la hora, cada vez más espaciado (2, 4, 8 s, sin pasar de T − 15 s); luego, cada 2 s
         const falta = cercaEntrar - 15_000 - ctx.ahora().getTime();
