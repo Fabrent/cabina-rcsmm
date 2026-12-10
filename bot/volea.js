@@ -157,6 +157,9 @@ function crear(ctx, T, h) {
     sFallo: false, // la búsqueda de antes no contestó (tiempo agotado, error): el Aulario va atascado
     claves: 0, // respuestas «contraseña» en esta volea
     textoCerrado: '', // lo que dice la búsqueda de antes de la hora con el día aún cerrado (normalizado)
+    textoPlazo: '', // el primer aviso de plazo de la volea, entero (estado.aulario.textoPlazo)
+    textoPlazoRango: 0, // …cuánto vale: habla del plazo (avisoDePlazo) +2, es del día (no de una sola cabina) +1
+    plazoFuentes: new Map(), // aviso de plazo (normalizado) → quién lo dijo: 'búsqueda' o los códigos de cabina
     vaciaCerrado: false, // …o si, cerrado, contesta sin cabinas y sin texto
     leyendoDudas: false,
     dudasLeidasEn: 0,
@@ -245,6 +248,7 @@ async function antes(ctx, F) {
       ctx,
       F,
       buscarEn(ctx, F, F.franjas[0].s.fecha, 'S', V.BUSQUEDA_ANTES_MS - 1_000).finally(() => (F.sPendiente = false)),
+      false,
     );
   }
   // (3) Conexiones listas para los disparos del primer momento (aparte: si la búsqueda de antes ve el día ya abierto, no
@@ -262,10 +266,11 @@ async function antes(ctx, F) {
   F.Tl = horaLocal(F.T, est);
   T = F.T; // (los disparos se calculan con la hora del Aulario: momentoDisparo)
   const ahora = ms();
-  // «Aceptó una reserva antes de su hora» quita los previos… durante un tiempo (luego se vuelve a mirar)
+  // «Aceptó una reserva antes de su hora» quita los previos (y el disparo de ya mismo de un día que ya enseña cabinas:
+  // ninguna reserva llega antes de su hora)… durante un tiempo (luego se vuelve a mirar)
   const au = ctx.estado.aulario || {};
-  const previos = !(au.aceptaAntes === true && Date.parse(au.visto || '') > ahora - V.ACEPTA_ANTES_CADUCA_MS);
-  const op = { MARGEN_MS: V.MARGEN_MS, SIN_RELOJ_MS: V.SIN_RELOJ_MS, previos, ADELANTO_MAX_MS: V.ADELANTO_MAX_MS };
+  F.aceptaAntes = au.aceptaAntes === true && Date.parse(au.visto || '') > ahora - V.ACEPTA_ANTES_CADUCA_MS;
+  const op = { MARGEN_MS: V.MARGEN_MS, SIN_RELOJ_MS: V.SIN_RELOJ_MS, previos: !F.aceptaAntes, ADELANTO_MAX_MS: V.ADELANTO_MAX_MS };
   const m0 = P.momentoDisparo(T, est, { ...op, PREVIOS_MS: V.PREVIOS_MS });
   const m1 = P.momentoDisparo(T, est, { ...op, PREVIOS_MS: V.PREVIOS_C1_MS });
   // (con el día ya enseñando cabinas antes de su hora, el disparo de prueba ya salió: ver probarYa)
@@ -287,7 +292,8 @@ async function antes(ctx, F) {
   F.primero = Math.min(F.principal, ...F.franjas.flatMap((x) => x.previos.flat()));
   // Antes de su hora ya enseña cabinas: puede que ya deje reservar (abre antes de lo que marca su reloj) o que la búsqueda
   // no mire el plazo y la reserva sí. Un disparo ya mismo a la mejor cabina libre; si no entra, lo de su hora sigue igual
-  if (F.yaAbierta) for (const x of F.franjas) if (x.s.fecha === F.yaAbierta) x.previos[0] = [ahora + 5, ...x.previos[0]];
+  // (si ya se sabe que acepta reservas antes de su hora, nada de ya mismo: todo a su hora)
+  if (F.yaAbierta && !F.aceptaAntes) for (const x of F.franjas) if (x.s.fecha === F.yaAbierta) x.previos[0] = [ahora + 5, ...x.previos[0]];
   const r = (x) => (Number.isFinite(x) ? Math.round(x) : null);
   if (!est.motivo && Number.isFinite(est.lo)) ctx.estado.aulario = { ...(ctx.estado.aulario || {}), desfase: { lo: Math.round(est.lo), hi: Math.round(est.hi), en: iso(ahora), ...(est.soloGet ? { soloGet: true } : {}) } };
   const p0 = F.franjas[0]?.previos || [[], []];
@@ -344,13 +350,14 @@ async function fuego(ctx, F) {
     lanes.push(carril(ctx, F, x, 0));
     if (x.orden.length > 1) lanes.push(carril(ctx, F, x, 1));
   }
-  for (const fecha of F.dias.keys()) tarea(ctx, F, vigilar(ctx, F, fecha));
+  for (const fecha of F.dias.keys()) tarea(ctx, F, vigilar(ctx, F, fecha), false);
   const fin = F.Tl + V.FIN_MAX_MS;
   let acabado = false;
   const todo = (async () => {
     await Promise.all(lanes.map((p) => p.catch((err) => fallo(ctx, F, err))));
-    F.sinCarriles = true; // (la lectura de dudas para: la lista del final ya lo mira)
-    // Lo que siga en vuelo (p. ej. un disparo previo colgado) puede ser una reserva: se espera su respuesta
+    F.sinCarriles = true; // (la lectura de dudas para: la lista del final ya lo mira; y las búsquedas ya no cuentan)
+    // Lo que siga en vuelo (p. ej. un disparo previo colgado) puede ser una reserva: se espera su respuesta. Una búsqueda,
+    // no (colgada, retendría hasta 45 s la lista del final y la anulación de las de más): lo que conteste ya no cambia nada
     for (let i = 0; i < F.tareas.length; i++) await F.tareas[i];
   })().finally(() => (acabado = true));
   while (!acabado && ms() < fin) await Promise.race([todo, ctx.dormir(Math.min(5_000, fin - ms()))]);
@@ -366,8 +373,10 @@ function fallo(ctx, F, err) {
   F.parar ||= 'local';
 }
 
-function tarea(ctx, F, p) {
-  F.tareas.push(Promise.resolve(p).catch((err) => fallo(ctx, F, err)));
+/** Algo que va aparte (un fallo suyo no tira la volea). El final de la volea lo espera, salvo una búsqueda (`esperar` = false). */
+function tarea(ctx, F, p, esperar = true) {
+  const t = Promise.resolve(p).catch((err) => fallo(ctx, F, err));
+  if (esperar) F.tareas.push(t);
 }
 
 function cab(x, c) {
@@ -547,10 +556,10 @@ async function carril(ctx, F, x, j) {
             // aparte (sin parar este carril) dice si esa cabina la cogió otra persona; si es así, el día abrió de verdad: a
             // por la siguiente libre, ya. Si sigue libre, la reserva aún mira el plazo: lo de su hora, igual
             const st0 = cab(x, c);
-            if (j === 0 && F.yaAbierta === x.s.fecha && !st0.vuelo.size && !st0.ok) {
+            if (j === 0 && F.yaAbierta === x.s.fecha && !F.aceptaAntes && !st0.vuelo.size && !st0.ok) {
               if (st0.noEn > miradoEn && ms() < salida - 1_000) {
                 miradoEn = st0.noEn;
-                tarea(ctx, F, buscarEn(ctx, F, x.s.fecha, 'B', 2_000));
+                tarea(ctx, F, buscarEn(ctx, F, x.s.fecha, 'B', 2_000), false);
               }
               // (la mejor libre, también la que guarda el carril 1: ese aún no ha disparado, va a su hora)
               const libreAqui = (k) => {
@@ -769,6 +778,7 @@ function aplicar(ctx, F, x, c, k, meta, res, q) {
   // (también una respuesta sin PasswordOK con ese texto: no es una reserva hecha, y si no, bloquearía la cabina ~1 s)
   const comoCerrado = !abiertaSegura && F.textoCerrado && res?.aviso && P.normalizar(res.aviso) === F.textoCerrado;
   if (comoCerrado && (['no', 'limite', 'cabina'].includes(k) || (k === 'dudosa' && res.motivo === 'respuesta' && !/registrad|confirmad/.test(F.textoCerrado)))) k = 'aun_no';
+  if (k === 'aun_no' || P.avisoDePlazo(res?.aviso)) apuntarPlazo(ctx, F, res?.aviso, c);
   // «Esa cabina no se puede» solo vale con el día abierto: antes, puede ser su forma de decir «aún no»
   if (k === 'cabina' && (antesDeHora || !d.abierta)) k = 'no';
   // «Máximo de reservas» antes de la hora, o sin saber aún si el día abrió, tampoco: se vuelve a probar (tres seguidos ya
@@ -792,7 +802,9 @@ function aplicar(ctx, F, x, c, k, meta, res, q) {
       abrir(ctx, F, x.s.fecha);
       // Aceptada seguro antes de su hora: la respuesta volvió antes de que su reloj marcase T (con el desfase más alto), o
       // su Date es de antes de T y fue rápida (sin cola: llegada y respuesta casi a la vez, se ponga Date al llegar o al
-      // salir). Con cola, un Date de antes de T no lo prueba (puede ser la hora de llegada)
+      // salir). Con cola, un Date de antes de T no lo prueba (puede ser la hora de llegada), ni el texto del plazo en el
+      // «sí»: el 09-12 uno llegó unos 0,15 s antes de T, tardó 383 ms y trajo «El tiempo máximo de anticipación…» (el
+      // aviso pudo salir al llegar y la reserva entrar ya pasada T). Es el riesgo aceptado de los previos (≤ 0,25 s + |θ|)
       const rapida = Number.isFinite(meta.t1) && Number.isFinite(meta.t0) && meta.t1 - meta.t0 < 300;
       if ((Number.isFinite(F.hi) && Number.isFinite(meta.t1) && meta.t1 + F.hi < F.T) || (antesDeHora && rapida)) {
         ctx.estado.aulario = { ...(ctx.estado.aulario || {}), aceptaAntes: true, visto: iso(t) };
@@ -837,11 +849,22 @@ function aplicar(ctx, F, x, c, k, meta, res, q) {
         st.aunNo = t;
         // Con el día «cerrado» y las reservas diciendo «aún no» con texto, un «no» distinto huele a que abrió y esa
         // cabina ya está cogida: que la búsqueda lo mire ya, sin esperar a su ritmo de 6–12 s
-        // (si las búsquedas están frenadas por un 403/429, nadie lo va a mirar: esa cabina se da por cogida y el centinela
-        //  pasa a la siguiente; si el día de verdad no ha abierto, esa contestará «aún no» con su texto)
-        if (d.reservaConTexto && d.sinBuscar) {
+        // (si las búsquedas están frenadas por un 403/429, o no contestan (colgadas, como el 09-12), nadie lo va a mirar:
+        //  esa cabina se da por cogida y el centinela pasa a la siguiente; si el día de verdad no ha abierto, esa contestará
+        //  «aún no» con su texto. Si no, el centinela se queda en una cabina ya cogida hasta que conteste una búsqueda)
+        if (d.reservaConTexto && (d.sinBuscar || busquedasMudas(d, t))) {
           st.tomada = true;
           st.tomadaEn = t;
+          // (y si la última búsqueda falló, no solo va lenta, el día se da por abierto, deducido: disparan todos los
+          //  carriles a la vez, no solo el centinela de una en una; si aún no abría, la siguiente «aún no» con su texto lo
+          //  vuelve a cerrar)
+          //  (una vez: si luego una «aún no» con texto lo vuelve a cerrar, otro «no» a secas ya no lo reabre hasta que
+          //  conteste una búsqueda; si no, va y viene, cada vez con todos los carriles, y gasta el cupo de la franja)
+          if (!d.sinBuscar && d.busquedaFallida && !d.reabiertaPorNo) {
+            d.reabiertaPorNo = true;
+            d.cerrada = false;
+            abrir(ctx, F, x.s.fecha, true);
+          }
         }
         if (d.reservaConTexto) d.despertar?.();
       } else if (conFecha && D - F.T >= V.DUDOSO_MS) {
@@ -982,7 +1005,7 @@ async function vigilar(ctx, F, fecha) {
   let rapidas = 0;
   // (tras un 403/429 a una búsqueda no se deja de mirar: la siguiente espera el freno de las búsquedas, que crece 3/12/20 s
   //  o lo que pida Retry-After; las reservas no esperan por él. Si contesta, vuelve a contar)
-  while (!F.parar && !F.cerrado && pendientes().length) {
+  while (!F.parar && !F.cerrado && !F.sinCarriles && pendientes().length) {
     const t0 = ms();
     await buscarEn(ctx, F, fecha, 'B', V.BUSQUEDA_MS);
     const d = F.dias.get(fecha);
@@ -1002,38 +1025,49 @@ async function vigilar(ctx, F, fecha) {
 async function buscarEn(ctx, F, fecha, q, timeoutMs) {
   const d = F.dias.get(fecha);
   const x0 = F.franjas.find((x) => x.s.fecha === fecha);
-  if (!d || !x0 || d.buscando) return;
+  if (!d || !x0 || d.buscando || F.sinCarriles) return;
   d.buscando = true;
   try {
-    // (si mientras espera su freno ese día ya no tiene nada pendiente, no sale: la volea no se queda esperándola)
-    const tEnvio = await turno(ctx, F, cerradaDia(d), 'buscarDisponibilidad', () => F.franjas.some((x) => x.s.fecha === fecha && puede(ctx, F, x)));
+    // (si mientras espera su freno ese día ya no tiene nada pendiente, no sale: la volea no se queda esperándola; ni si
+    //  entretanto acabaron los carriles)
+    const cerrada = cerradaDia(d);
+    const tEnvio = await turno(ctx, F, cerrada, 'buscarDisponibilidad', () => F.franjas.some((x) => x.s.fecha === fecha && puede(ctx, F, x)));
     if (tEnvio == null) return;
+    if (F.sinCarriles) return void soltarTurno(F, tEnvio, cerrada);
     const t0 = ctx.ahora().getTime();
     const meta = {};
     let r;
     let aviso = '';
+    d.buscandoDesde = t0; // (desde cuándo espera la búsqueda que va en vuelo: ver busquedasMudas)
+    d.buscandoHasta = t0 + timeoutMs; // …y hasta cuándo puede seguir esperando (ver cerrar)
     try {
       const res = await ctx.cli.buscar(fecha, x0.s.desde, x0.s.hasta, {}, { intentos: 1, timeoutMs, meta });
       aviso = res.aviso || '';
-      const aulas = P.agruparAulas(res.aulas);
-      for (const [k, v] of aulas) ctx.vistas.set(k, v);
-      d.sinBuscar = false; // vuelve a contestar
-      const D = Date.parse(meta.fecha || '');
-      const despues = despuesDeHora(F, t0, D);
-      if (res.aviso || !aulas.size) {
-        // Antes de su hora, lo que diga con el día cerrado se aprende: luego, lo mismo es «aún no» (no se conocen los textos)
-        if (q === 'S' && !despues) {
-          if (res.aviso) F.textoCerrado = P.normalizar(res.aviso);
-          else F.vaciaCerrado = true;
-        }
-        const igual = !!res.aviso && !!F.textoCerrado && P.normalizar(res.aviso) === F.textoCerrado;
-        const plazo = P.clasificarAviso(res.aviso) === 'fuera_de_plazo' || P.avisoDePlazo(res.aviso) || igual || (!res.aviso && F.vaciaCerrado);
-        r = plazo ? 'aun_no' : res.aviso ? 'aviso' : 'vacia';
-        if (plazo) for (const x of F.franjas) if (x.s.fecha === fecha) x.e.vistaCerrada = iso(ctx.ahora().getTime());
-        if (plazo && despues && !F.cerrado && (!d.abierta || d.deducida)) cerrarDia(ctx, F, fecha);
-      } else {
-        r = 'abierta';
-        if (!F.cerrado) {
+      // Con los carriles ya acabados (el final de la volea no espera a las búsquedas), lo que conteste ya no cambia nada:
+      // ni lo resuelto ni lo que viene después (la lista del final, las anulaciones, el camino de siempre). Solo se apunta
+      if (F.sinCarriles || F.cerrado) r = 'tarde';
+      else {
+        const aulas = P.agruparAulas(res.aulas);
+        for (const [k, v] of aulas) ctx.vistas.set(k, v);
+        d.sinBuscar = false; // vuelve a contestar
+        d.busquedaFallida = false;
+        d.reabiertaPorNo = false;
+        const D = Date.parse(meta.fecha || '');
+        const despues = despuesDeHora(F, t0, D);
+        if (res.aviso || !aulas.size) {
+          // Antes de su hora, lo que diga con el día cerrado se aprende: luego, lo mismo es «aún no» (no se conocen los textos)
+          if (q === 'S' && !despues) {
+            if (res.aviso) F.textoCerrado = P.normalizar(res.aviso);
+            else F.vaciaCerrado = true;
+          }
+          const igual = !!res.aviso && !!F.textoCerrado && P.normalizar(res.aviso) === F.textoCerrado;
+          const plazo = P.clasificarAviso(res.aviso) === 'fuera_de_plazo' || P.avisoDePlazo(res.aviso) || igual || (!res.aviso && F.vaciaCerrado);
+          r = plazo ? 'aun_no' : res.aviso ? 'aviso' : 'vacia';
+          if (plazo) apuntarPlazo(ctx, F, res.aviso);
+          if (plazo) for (const x of F.franjas) if (x.s.fecha === fecha) x.e.vistaCerrada = iso(ctx.ahora().getTime());
+          if (plazo && despues && (!d.abierta || d.deducida)) cerrarDia(ctx, F, fecha);
+        } else {
+          r = 'abierta';
           const antesDeSuHora = q === 'S' && !despues && F.principal === Infinity && !F.yaAbierta;
           if (antesDeSuHora) F.yaAbierta = fecha; // antes de su hora ya enseña cabinas (ese día)
           abrir(ctx, F, fecha);
@@ -1047,11 +1081,14 @@ async function buscarEn(ctx, F, fecha, q, timeoutMs) {
       // Un 403/429 a una búsqueda: mientras no vuelva a contestar, ese día no se espera por las búsquedas para decidir
       // (decidirNoDudoso); la siguiente espera su freno (solo el de las búsquedas). Las reservas siguen a lo suyo
       if (st === 403 || st === 429) d.sinBuscar = true;
+      d.busquedaFallida = true; // (tiempo agotado, 5xx, sin conexión: ver busquedasMudas)
       // La de antes de la hora no contestó (tiempo agotado, sin conexión, 5xx o lenta): el Aulario va atascado.
       // Un 4xx rápido no dice nada de atasco
       const lenta = (meta.t1 ?? ctx.ahora().getTime()) - t0 >= V.LENTO_MS;
       if (q === 'S' && (!(st >= 400 && st < 500) || lenta)) F.sFallo = true;
     } finally {
+      d.buscandoDesde = 0;
+      d.buscandoHasta = 0;
       F.enVuelo--;
       liberar(F);
     }
@@ -1068,6 +1105,9 @@ function despuesDeHora(F, t0, D) {
   if (F.lo != null && Number.isFinite(t0) && t0 + F.lo >= F.T) return true;
   return Number.isFinite(D) && D >= F.T + V.TARDIA_MS;
 }
+
+/** ¿Las búsquedas de ese día no contestan? (la última falló, o la que va en vuelo lleva ya ESPERA_BUSQUEDA_MS sin nada) */
+const busquedasMudas = (d, t) => !!d.busquedaFallida || (!!d.buscandoDesde && t - d.buscandoDesde >= V.ESPERA_BUSQUEDA_MS);
 
 /** El Aulario dice «aún no» ya pasada su hora: los «no» sin más de ese día no eran «ocupada». */
 function cerrarDia(ctx, F, fecha) {
@@ -1122,9 +1162,13 @@ async function cerrar(ctx, F) {
     for (const [c, st] of x.cab) if (st.vuelo.size && !v.dudas.includes(c)) v.dudas.push(c);
   }
   if (!ctx.contrasenaMal && F.franjas.some((x) => x.disparos)) {
+    // Una búsqueda que la volea ya no esperó y sigue en vuelo dice que el Aulario va atascado: la primera lectura espera
+    // también lo que le queda a ella (cortarla antes solo le haría perder su sitio en la cola: esperando a la búsqueda, la
+    // lista habría salido al acabar esta y esperado sus 60 s; así contesta como mucho cuando entonces)
+    const colgada = Math.max(0, ...[...F.dias.values()].map((d) => (d.buscandoHasta || 0) - finFuego));
     for (let i = 0; i < V.LIMPIAR_INTENTOS; i++) {
       const t0 = ctx.ahora().getTime();
-      const ok = await h.refrescarSeguro(ctx, { intentos: 1, timeoutMs: V.LECTURA_MS });
+      const ok = await h.refrescarSeguro(ctx, { intentos: 1, timeoutMs: V.LECTURA_MS + (i ? 0 : colgada) });
       evento(ctx, F, { q: 'L', t0, ms: ctx.ahora().getTime() - t0, r: ok ? 'lista' : 'error' });
       if (ok) break;
       if (i < V.LIMPIAR_INTENTOS - 1) await ctx.dormir(V.LIMPIAR_PAUSA_MS);
@@ -1388,16 +1432,36 @@ function fmt(msRel) {
 function evento(ctx, F, { q, s = '', c = '', t0, ms = 0, http = 0, fecha = null, r, a = '' }) {
   const n = ++F.n;
   const D = Date.parse(fecha || '');
-  const ev = { n, t: Math.round(t0 - F.T), q, s: String(s).slice(0, 6), c: String(c), ms: Math.round(ms), http, srv: Number.isFinite(D) ? Math.round((D - F.T) / 1000) : null, r, a: texto(a, 60) };
+  const ev = { n, t: Math.round(t0 - F.T), q, s: String(s).slice(0, 6), c: String(c), ms: Math.round(ms), http, srv: Number.isFinite(D) ? Math.round((D - F.T) / 1000) : null, r, a: texto(a, 120) };
   const linea = `#${n} T${fmt(ev.t)} ${q} ${ev.s} ${ev.c} → ${r}${http ? ` http ${http}` : ''}${ev.srv != null ? ` · hora Aulario T${ev.srv >= 0 ? '+' : ''}${ev.srv} s` : ''} (${(ev.ms / 1000).toFixed(3)} s)${ev.a ? ` «${ev.a}»` : ''}`;
   // En estado.json, una línea por petición (q: H hora, S búsqueda de antes, P disparo previo, R disparo, B búsqueda, L lista)
   if (F.eventos.length < V.EVENTOS_MAX) F.eventos.push(linea.replace(/\s+/g, ' '));
   ctx.log(`[volea] ${linea}`);
 }
 
+/** El primer aviso de plazo («aún no») de la volea, entero (el registro lo corta): queda en estado.aulario.textoPlazo con
+ *  su fecha (el texto exacto del Aulario, para reconocerlo la próxima vez). Uno que solo cuenta como plazo por ser lo que
+ *  dijo la búsqueda con el día cerrado (F.textoCerrado) lo sustituye el primero que de verdad hable del plazo (p. ej. el
+ *  de una reserva). `cabina`: la de la reserva que lo dijo (sin ella, la búsqueda). El de una sola cabina puede ser una
+ *  norma suya («esta cabina, con 2 días de antelación»), no el del día: queda con `delDia: false` (el camino de siempre
+ *  no se fía de él) hasta que lo diga otra cabina o la búsqueda, o sea lo que dijo la búsqueda con el día cerrado */
+function apuntarPlazo(ctx, F, aviso, cabina = null) {
+  if (!aviso) return;
+  const n = P.normalizar(aviso);
+  const quien = F.plazoFuentes.get(n) || new Set();
+  F.plazoFuentes.set(n, quien.add(cabina == null ? 'búsqueda' : String(cabina)));
+  const delDia = quien.has('búsqueda') || quien.size >= 2 || n === F.textoCerrado;
+  const rango = (P.avisoDePlazo(aviso) ? 2 : 0) + (delDia ? 1 : 0);
+  if (F.textoPlazo && rango <= F.textoPlazoRango) return;
+  F.textoPlazo = texto(aviso, 300);
+  F.textoPlazoRango = rango;
+  ctx.estado.aulario = { ...(ctx.estado.aulario || {}), textoPlazo: { texto: F.textoPlazo, visto: iso(ctx.ahora().getTime()), ...(delDia ? {} : { delDia: false }) } };
+}
+
 function guardar(ctx, F) {
   const { estado } = ctx;
-  const ap = { objetivo: iso(F.T), reloj: F.reloj, franjas: F.resumen, eventos: F.eventos, peticiones: F.peticiones + F.peticionesCerrada, parada: F.parar, fin: iso(ctx.ahora().getTime()) };
+  // (una copia de los eventos: lo que conteste más tarde, p. ej. una búsqueda que la volea ya no esperó, no la cambia)
+  const ap = { objetivo: iso(F.T), reloj: F.reloj, franjas: F.resumen, eventos: [...F.eventos], peticiones: F.peticiones + F.peticionesCerrada, parada: F.parar, fin: iso(ctx.ahora().getTime()) };
   estado.aperturas = [...(Array.isArray(estado.aperturas) ? estado.aperturas : []), ap].slice(-V.APERTURAS_MAX);
   const r = Object.values(F.resumen)
     .map((x) => `${P.fechaCorta(x.fecha)} ${x.desde} ${x.resultado}`)

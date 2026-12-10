@@ -308,6 +308,7 @@ export async function ejecutar({
     listaOk: false, // la lista de reservas se leyó bien en esta pasada
     listaEn: 0,
     rafagas: new Set(), // `${id}@${ms}`: ráfagas ya hechas en esta pasada (una por día y apertura)
+    plazoEnReserva: new Map(), // día → el texto del plazo del día que dijo su reserva (el ya apuntado, o en dos cabinas), normalizado
     anulaciones: new Map(), // id → { descripcion, estaba, enviada }: lo visto en el primer intento de esta pasada
     anularPend: [], // anulaciones pedidas desde la app que esta pasada tiene que hacer
     anularReleidas: 0, // de ellas, las que la app pidió mientras la pasada esperaba (releerDatos)
@@ -817,6 +818,13 @@ function marcarFuturas(ctx, futuras) {
   }
 }
 
+/** ¿Es el texto del plazo que apuntó la volea (estado.aulario.textoPlazo, el de esta pasada o el de otra apertura)? No
+ *  si lo dijo una sola cabina (`delDia: false`): puede ser una norma suya, no la del día */
+function plazoConocido(ctx, aviso) {
+  const p = ctx.estado.aulario?.textoPlazo;
+  return !!p?.texto && p.delDia !== false && P.normalizar(P.limpiarTexto(aviso, 300)) === P.normalizar(p.texto);
+}
+
 function marcar(e, estado, motivo, mensaje) {
   Object.assign(e, { estado, motivo, mensaje: P.limpiarTexto(mensaje, 400), proximo: null });
   return e;
@@ -1068,6 +1076,8 @@ async function intentar(ctx, s, { esperaMs, red, cederEn } = {}) {
     return marcar(e, 'sin_hueco', 'ocupadas', s.alternativa === 'no' && nombres.length ? `Ocupadas: ${nombres.join(', ')}` : 'No hay ninguna cabina libre que encaje');
   }
   let ultimoNo = '';
+  let plazoNo = ''; // el primer «no» con el texto del plazo
+  const plazos = new Map(); // texto de plazo (normalizado) → cuántas cabinas lo dijeron
   for (const a of candidatas.slice(0, MAX_CANDIDATAS)) {
     let res;
     try {
@@ -1094,9 +1104,25 @@ async function intentar(ctx, s, { esperaMs, red, cederEn } = {}) {
       return marcar(e, 'error', 'contrasena', res.mensaje);
     }
     if (res.motivo === 'ocupada') {
-      ultimoNo = res.mensaje || '';
+      // Un «no» con el texto del plazo es «aún no» (la búsqueda ya enseñaba cabinas, pero la reserva mira el plazo): ni
+      // ocupada ni máximo. Si es el texto del plazo que ya apuntó la volea (en esta pasada o en otra apertura) o lo dicen
+      // dos cabinas, es el día (las demás dirían lo mismo): a esperar, como con el aviso de la búsqueda (y la prórroga), y
+      // en lo que queda de pasada basta con una. Si no (puede ser una norma de esa cabina), se prueba la siguiente
+      if (P.avisoDePlazo(res.aviso)) {
+        plazoNo ||= res.aviso;
+        // (el mismo texto: dos normas distintas de dos cabinas no son el plazo del día)
+        const n = P.normalizar(P.limpiarTexto(res.aviso, 300));
+        plazos.set(n, (plazos.get(n) || 0) + 1);
+        if (plazoConocido(ctx, res.aviso) || plazos.get(n) >= 2 || ctx.plazoEnReserva.get(s.fecha) === n) {
+          ctx.plazoEnReserva.set(s.fecha, n);
+          break;
+        }
+      } else ultimoNo = res.mensaje || '';
       // Ráfaga compartida: no acaparar el minuto de los demás; la siguiente vuelta busca de nuevo
-      if (cederEn && ctx.ahora().getTime() >= cederEn) return marcar(e, 'sin_hueco', 'ocupadas', 'Se ocuparon justo antes de reservar');
+      if (cederEn && ctx.ahora().getTime() >= cederEn) {
+        if (plazoNo) break;
+        return marcar(e, 'sin_hueco', 'ocupadas', 'Se ocuparon justo antes de reservar');
+      }
       await ctx.dormir(300);
       continue;
     }
@@ -1115,6 +1141,11 @@ async function intentar(ctx, s, { esperaMs, red, cederEn } = {}) {
   }
   // Si el «no» venía con un texto de máximo de reservas, es eso (y no tiene sentido insistir en la ráfaga)
   if (ultimoNo && P.avisoDeLimite(ultimoNo)) return marcar(e, 'sin_hueco', 'limite', ultimoNo);
+  // Alguna dijo el texto del plazo y ninguna entró: «aún no», a esperar (y la prórroga)
+  if (plazoNo) {
+    e.vistaCerrada = ctx.ahora().toISOString();
+    return marcar(e, 'esperando', 'fuera_de_plazo', plazoNo);
+  }
   return marcar(e, 'sin_hueco', 'ocupadas', 'Se ocuparon justo antes de reservar');
 }
 
