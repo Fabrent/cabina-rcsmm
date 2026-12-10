@@ -1535,7 +1535,10 @@ async function momento(ctx, L, m) {
 async function medir(ctx, L, f, fin) {
   if (L.frenada || (ctx.cli.frenadoHasta?.('buscarDisponibilidad') ?? 0) > ctx.ahora().getTime()) return { r: 'frenada' };
   try {
-    const res = await ctx.cli.buscar(f.s.fecha, f.s.desde, f.s.hasta, {}, { intentos: 1, timeoutMs: Math.max(1_000, fin - ctx.ahora().getTime()) });
+    // (en ms enteros: la hora de la volea lleva ,5 si el desfase estimado del Aulario sale a medio milisegundo, y
+    //  AbortSignal.timeout, el temporizador de verdad, solo admite enteros: la búsqueda ni saldría)
+    const espera = Math.max(1_000, Math.floor(fin - ctx.ahora().getTime()));
+    const res = await ctx.cli.buscar(f.s.fecha, f.s.desde, f.s.hasta, {}, { intentos: 1, timeoutMs: espera });
     return contarLibres(ctx, L, res, f.s) || { r: 'error' };
   } catch (err) {
     if (err?.status === 403 || err?.status === 429) {
