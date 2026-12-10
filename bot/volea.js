@@ -78,6 +78,13 @@ export const V = {
   REVISAR_TARDE_MS: 20 * 60_000, // una lista leída tanto después de la volea ya trae lo que entrase tarde
   EVENTOS_MAX: 160,
   APERTURAS_MAX: 2,
+  // Tras la volea, cómo se llenan las cabinas (solo mira): cuántas quedan libres a T + estos s (hora del Aulario)
+  LLENADO_S: [60, 120, 180],
+  LLENADO_FRANJAS: 3,
+  LLENADO_ESPERA_MS: 20_000, // las búsquedas de un momento, un intento cada una y todas acabadas como tarde esto después
+  LLENADO_ENTRE_MS: 1_000, // (escalonadas: una por segundo)
+  LLENADO_MAX: 30,
+  LLENADO_APP_MS: 15_000, // con la pasada ya acabada, cada cuánto se mira si la app guardó algo (ver mirarApp)
 };
 
 /** Ritmo con el día «aún no» confirmado: rápido al principio (puede abrir con unos segundos de retraso), luego menos. */
@@ -109,6 +116,8 @@ export async function volea(ctx, lista, T, h) {
   }
   await cerrar(ctx, F);
   if (ctx.contrasenaMal) return [];
+  // Cómo se llenan las cabinas, en segundo plano: lo que siga no espera por ello (la pasada, solo antes de guardar)
+  llenado(ctx, F, lista);
   // Al anular reservas de más se libera cupo: lo que dio «máximo» (quizá por ellas) vuelve a probarse enseguida.
   // Si el Aulario frenó (403/429), también: el camino de siempre busca antes y va a su ritmo
   const liberado = ctx.estado.anuladas.length > anuladasAntes;
@@ -1422,6 +1431,198 @@ export function avisarFallosDeLimpieza(ctx) {
   }
 }
 
+// ---------------------------------------------------------------- después: cómo se llenan las cabinas
+
+/** Tras la volea, solo mirando: cuántas cabinas del catálogo quedan libres en las horas de cada franja a T+60, T+120 y
+ *  T+180 s (hora del Aulario). Va en segundo plano: nada de lo que hace la pasada después espera por ello, y ella lo
+ *  espera solo justo antes de guardar el estado (esperarLlenado). Un momento sale solo con la pasada ya acabada y todas
+ *  las franjas de esa apertura resueltas o sin hueco; si no, «sin medir» (la ráfaga de después y su prórroga ya apuntan
+ *  lo que ven sus búsquedas: anotarLlenado). Una búsqueda por franja (como mucho 3), un intento y 20 s como mucho; con el
+ *  Aulario frenando (403/429), ninguna. No cuenta para ningún tope ni toca solicitudes, reservas, la lista de cabinas ni
+ *  avisos: solo estado.aperturas[…].llenado y el registro. */
+function llenado(ctx, F, lista) {
+  if (!F.ap || !V.LLENADO_S.length) return; // (sin momentos, nada: tampoco lo de la prórroga)
+  try {
+    const franjas = [];
+    for (const s of [...lista].sort((a, b) => (a.fecha + a.desde).localeCompare(b.fecha + b.desde))) {
+      const k = `${s.fecha} ${s.desde} ${s.hasta}`;
+      if (franjas.length < V.LLENADO_FRANJAS && !franjas.some((f) => f.k === k)) franjas.push({ k, s, franja: `${s.desde}–${s.hasta}` });
+    }
+    const L = { Tl: F.Tl, ids: lista.map((s) => s.id), franjas, ap: F.ap, fin: false, cerrado: false, frenada: false, huecos: new Set() };
+    // (lo que tenía guardado la app al empezar la pasada: si cambia, deja de medir; ver mirarApp)
+    Object.assign(L, { huella: ctx.huellaInicio || null, mirarEn: 0, mirando: null, cortado: false });
+    L.acabada = new Promise((r) => (L.acabar = r));
+    L.hecho = momentos(ctx, L).catch((err) => falloLlenado(ctx, err));
+    (ctx.llenados ||= []).push(L);
+  } catch (err) {
+    falloLlenado(ctx, err); // (solo mira: un fallo suyo no estorba a nada)
+  }
+}
+
+const falloLlenado = (ctx, err) => ctx.log(`[volea] llenado: fallo inesperado: ${err?.message || err}`);
+
+async function momentos(ctx, L) {
+  const ms = () => ctx.ahora().getTime();
+  // Con la pasada ya acabada, solo si hay algo que medir (ya no cambiará nada). Con la contraseña mala o la pausa, nada
+  // (y sin esperar al momento siguiente para saberlo: no alarga la pasada); tampoco si ya no se va a guardar, ni si la
+  // app guardó algo (la pasada que eso lanza espera a que acabe esta: ver mirarApp)
+  const parar = () => L.cancelado || L.cortado || ctx.contrasenaMal || ctx.pausadaDurante || (L.fin && !apto(ctx, L));
+  for (const m of V.LLENADO_S) {
+    const t = L.Tl + m * 1000;
+    if (ms() > t) continue; // (pasó mientras duraba la volea)
+    // (a ratos de 1 s como mucho: lo que quede de una espera cuando acaba la pasada no alarga el proceso; y mientras
+    //  la pasada sigue, también se despierta en cuanto acaba)
+    const dormir = () => ctx.dormir(Math.min(1_000, t - ms()));
+    while (ms() < t && !parar()) {
+      if (L.fin) mirarApp(ctx, L);
+      await (L.fin ? dormir() : Promise.race([dormir(), L.acabada]));
+    }
+    if (parar()) return;
+    await momento(ctx, L, m);
+  }
+}
+
+/** Con la pasada ya acabada, el llenado la alarga hasta T+180 s; y en GitHub, lo que lanza la app al guardar algo (otro
+ *  día, una anulación, «Comprobar ahora», la pausa…) espera a que acabe (van una detrás de otra). Si la app guardó algo
+ *  desde que empezó la pasada, no se mide más: así su pasada entra enseguida. También si esta ya lo trajo al releer antes
+ *  de la volea: la que lanzó ese cambio espera igual. Se mira cada LLENADO_APP_MS, aparte (ningún momento espera por
+ *  ello): en GitHub, antes se trae lo que haya (git pull, como releerDatos). Sin poder mirarlo, se sigue midiendo. */
+function mirarApp(ctx, L) {
+  if (!ctx.datosCambiados || L.mirando || L.cortado || ctx.ahora().getTime() < L.mirarEn) return;
+  L.mirando = Promise.resolve()
+    .then(() => ctx.datosCambiados(L.huella))
+    .then((cambio) => {
+      if (!cambio || L.cortado) return;
+      L.cortado = true;
+      ctx.log(`[volea] llenado: la app guardó algo (T+${Math.round((ctx.ahora().getTime() - L.Tl) / 1000)} s); no se mide más, para que su pasada no espere a esta`);
+    })
+    .catch(() => {}) // (sin red o sin git: se sigue midiendo)
+    .finally(() => {
+      L.mirarEn = ctx.ahora().getTime() + V.LLENADO_APP_MS;
+      L.mirando = null;
+    });
+}
+
+/** Un momento: una búsqueda por franja, escalonadas y acabadas todas como tarde LLENADO_ESPERA_MS después. */
+async function momento(ctx, L, m) {
+  if (!apto(ctx, L)) return void ctx.log(`[volea] llenado T+${m} s: sin medir (alguna franja aún se intenta o no está resuelta)`);
+  // Solo con la pasada ya acabada: lo que sigue haciendo en el Aulario (otros días, la anulación que libera cupo y su
+  // reintento, la limpieza de reservas de más, el catálogo) pasa por los mismos limitadores (por IP) y la misma cola, y a
+  // la vez estas búsquedas le podrían hacer perder una reserva o una anulación
+  if (!L.fin) return void ctx.log(`[volea] llenado T+${m} s: sin medir (la pasada sigue con otra cosa)`);
+  if ((L.ap.llenado?.length || 0) >= V.LLENADO_MAX) return;
+  const t0 = L.Tl + m * 1000;
+  const puntos = await Promise.all(
+    L.franjas.map(async (f, i) => {
+      await hasta(ctx, t0 + i * V.LLENADO_ENTRE_MS);
+      // (ese minuto ya apuntado, p. ej. por una búsqueda de la prórroga: no se pide nada; ni si ya no se va a guardar)
+      if (L.cancelado || L.huecos.has(hueco(f, m))) return { f, p: null };
+      return { f, p: { t: m, franja: f.franja, ...(await medir(ctx, L, f, t0 + V.LLENADO_ESPERA_MS)) } };
+    }),
+  );
+  // (en el registro, solo lo que queda apuntado)
+  let dicho = false;
+  const partes = [];
+  for (const { f, p } of puntos) {
+    if (!p || !apuntarLlenado(L, f, p)) continue;
+    partes.push(`${p.franja}: ${p.r || `${p.libres} ${dicho ? '' : 'libres '}de ${p.de}`}`);
+    dicho ||= !p.r;
+  }
+  if (partes.length) ctx.log(`[volea] llenado T+${m} s · ${partes.join(' · ')}`);
+}
+
+/** Una búsqueda de solo lectura (sin ctx.vistas: tampoco cambia la lista de cabinas). Tras un 403/429, ninguna más. */
+async function medir(ctx, L, f, fin) {
+  if (L.frenada || (ctx.cli.frenadoHasta?.('buscarDisponibilidad') ?? 0) > ctx.ahora().getTime()) return { r: 'frenada' };
+  try {
+    const res = await ctx.cli.buscar(f.s.fecha, f.s.desde, f.s.hasta, {}, { intentos: 1, timeoutMs: Math.max(1_000, fin - ctx.ahora().getTime()) });
+    return contarLibres(ctx, L, res, f.s) || { r: 'error' };
+  } catch (err) {
+    if (err?.status === 403 || err?.status === 429) {
+      L.frenada = true;
+      return { r: 'frenada' };
+    }
+    return { r: err instanceof ErrorAulario && err.motivo === 'red' && !err.status && !err.noEnviada ? 'sin respuesta' : 'error' };
+  }
+}
+
+/** Cabinas del catálogo que da la búsqueda (`de`) y las que da libres en toda la franja (`libres`: las del bot ya salen
+ *  ocupadas; es lo que queda para los demás). null si no da ninguna (p. ej. un aviso). El catálogo, el de la primera
+ *  cuenta (L.cat) para toda la serie: si la pasada lo actualiza a medias, «de» no cambia sin cambiar el Aulario. */
+function contarLibres(ctx, L, res, s) {
+  if (!L.cat?.size) L.cat = new Set((ctx.estado.catalogo?.aulas || []).map((a) => String(a.codigo)));
+  const dar = [...P.agruparAulas(res?.aulas).values()].filter((a) => L.cat.has(a.codigo));
+  return dar.length ? { libres: dar.filter((a) => P.estaLibre(a, s.desde, s.hasta)).length, de: dar.length } : null;
+}
+
+/** ¿Se puede medir? Ninguna franja de la apertura se está intentando (ctx.intentando) y todas están resueltas o sin hueco. */
+function apto(ctx, L) {
+  return L.ids.every((id) => {
+    const e = ctx.estado.solicitudes[id];
+    return ctx.descartadas?.has(id) || (!ctx.intentando?.has(id) && (P.FINALES.has(e?.estado) || e?.estado === 'sin_hueco'));
+  });
+}
+
+const hueco = (f, t) => `${f.k}@${Math.floor(t / 60)}`;
+
+/** Como mucho un punto por franja y minuto desde T (en el primero, ninguno) y LLENADO_MAX en total. */
+function apuntarLlenado(L, f, p) {
+  const h = hueco(f, p.t);
+  if (L.cerrado || p.t < 60 || L.huecos.has(h) || (L.ap.llenado?.length || 0) >= V.LLENADO_MAX) return false;
+  L.huecos.add(h);
+  (L.ap.llenado ||= []).push(p);
+  return true;
+}
+
+/** Una búsqueda del camino de siempre tras la volea (la ráfaga de después, la prórroga) apunta también cuántas había
+ *  libres, sin peticiones de más (`t`: cuando contestó). */
+export function anotarLlenado(ctx, s, res) {
+  try {
+    for (const L of ctx.llenados || []) {
+      const f = L.franjas.find((x) => x.k === `${s.fecha} ${s.desde} ${s.hasta}`);
+      const c = f && contarLibres(ctx, L, res, s);
+      const p = c && { t: Math.round((ctx.ahora().getTime() - L.Tl) / 1000), franja: f.franja, ...c, origen: 'prórroga' };
+      if (p && apuntarLlenado(L, f, p)) ctx.log(`[volea] llenado T+${p.t} s (prórroga) · ${p.franja}: ${p.libres} libres de ${p.de}`);
+    }
+  } catch (err) {
+    falloLlenado(ctx, err); // (nunca estorba al intento que lo llama)
+  }
+}
+
+/** La pasada ya no hace nada más en el Aulario (justo antes de guardar el estado): desde aquí los momentos que falten
+ *  pueden salir, sin esperar al aviso. */
+export function acabarLlenado(ctx) {
+  for (const L of ctx.llenados || []) {
+    if (L.fin) continue;
+    L.fin = true;
+    L.acabar();
+  }
+}
+
+/** El estado no se pudo guardar: lo que se midiese no lo guardaría nadie. Ninguna búsqueda más (como mucho acaba la que
+ *  ya iba) y nada que alargue el proceso. */
+export function cancelarLlenado(ctx) {
+  for (const L of ctx.llenados || []) {
+    L.cancelado = true;
+    L.cerrado = true;
+    if (!L.fin) {
+      L.fin = true;
+      L.acabar();
+    }
+  }
+}
+
+/** Después del aviso: lo que quede del llenado. Si la pasada acaba antes, la alarga hasta T+180 s y sus búsquedas (como
+ *  tarde T+200 s); los momentos que pasaron con ella viva ya no salen. Luego, nada más. ¿Había algo que esperar? */
+export async function esperarLlenado(ctx) {
+  const todos = ctx.llenados || [];
+  acabarLlenado(ctx);
+  await Promise.all(todos.map((L) => L.hecho));
+  await Promise.all(todos.map((L) => L.mirando)); // (si aún mira lo de la app: un git pull, como mucho 15 s)
+  for (const L of todos) L.cerrado = true;
+  return todos.length > 0;
+}
+
 // ---------------------------------------------------------------- registro
 
 function fmt(msRel) {
@@ -1462,6 +1663,7 @@ function guardar(ctx, F) {
   const { estado } = ctx;
   // (una copia de los eventos: lo que conteste más tarde, p. ej. una búsqueda que la volea ya no esperó, no la cambia)
   const ap = { objetivo: iso(F.T), reloj: F.reloj, franjas: F.resumen, eventos: [...F.eventos], peticiones: F.peticiones + F.peticionesCerrada, parada: F.parar, fin: iso(ctx.ahora().getTime()) };
+  F.ap = ap; // (ahí apunta luego el llenado)
   estado.aperturas = [...(Array.isArray(estado.aperturas) ? estado.aperturas : []), ap].slice(-V.APERTURAS_MAX);
   const r = Object.values(F.resumen)
     .map((x) => `${P.fechaCorta(x.fecha)} ${x.desde} ${x.resultado}`)
