@@ -47,6 +47,53 @@ export class ErrorAulario extends Error {
   }
 }
 
+// Centros cuyo IDCentro y ladb ya se conocen (de selcentro.php filtrado por el centro, como lo pide la app oficial al
+// arrancar con su cookie; comprobado el 16-12-2026). Desde el 12-12-2026 selcentro.php sin filtro responde
+// {"error":{"text":SQLSTATE[HY000] [1049] Unknown database 'codexpro_9'}} (la base de datos de otro centro), que no es
+// JSON; la app oficial sigue entrando porque guarda el centro en una cookie y no vuelve a pedir la lista. Si la lista
+// contesta algo que no sirve, el bot pide solo la ficha del centro conocido (como la app oficial) y, si el Aulario la
+// confirma, entra con sus datos conocidos; sin esa confirmación no manda la contraseña. Si la lista contesta bien, manda la lista.
+export const CENTROS_CONOCIDOS = Object.freeze([Object.freeze({ Centro: 'Real Conservatorio Superior de Música de Madrid', IDCentro: 20, ladb: 20 })]);
+
+/** ¿Es el RCSMM? (el criterio de siempre al buscarlo en la lista sin centro preferido) */
+const esRcsmm = (nombre) => {
+  const n = normalizar(nombre);
+  return n.includes('real conservatorio superior de musica') || /\brcsmm\b/.test(n);
+};
+
+/** El centro conocido que vale para `preferido` (vacío: el RCSMM); null si no hay ninguno. */
+export function centroConocido(preferido = '') {
+  const pref = normalizar(preferido);
+  if (!pref) return CENTROS_CONOCIDOS[0] ?? null;
+  return CENTROS_CONOCIDOS.find((c) => normalizar(c.Centro) === pref || String(c.IDCentro) === String(preferido).trim()) ?? null;
+}
+
+/** Lo que el cliente usa para entrar, a partir de una fila de selcentro.php (igual que SelCentroController.js:
+ *  IDCentro numérico → centro CÓDEX Pro, "CMU"/"X50"). */
+function datosDeCentro(c) {
+  // eslint-disable-next-line no-restricted-globals
+  const codexPro = !isNaN(c.IDCentro);
+  return codexPro
+    ? { nombre: String(c.Centro), codexPro, tipocentro: 'CMU', centro: 'X50', id: String(c.ladb) }
+    : { nombre: String(c.Centro), codexPro, tipocentro: String(c.IDCentro).slice(0, 3), centro: String(c.IDCentro).slice(3), id: String(c.ladb) };
+}
+
+/** La lista de centros contestó, pero no sirve: un texto que no es JSON o sin centros. Un error HTTP, un 403/429 o sin
+ *  respuesta no cuentan (el Aulario va mal o frena): eso lo resuelven los reintentos y frenos de siempre. */
+const listaRota = (e) => e instanceof ErrorAulario && (e.motivo === 'formato' || e.motivo === 'centro');
+
+/** `op` de una petición (intentos, espera): si es una función, se calcula justo cuando sale cada una (en la ventana de la
+ *  volea, la espera depende de la hora a la que sale: la ficha sale después de la lista). */
+const opAhora = (op) => (typeof op === 'function' ? op() : op);
+
+/** ¿La ficha es la del centro conocido? Su nombre (sin mayúsculas ni tildes) o, si CÓDEX lo retoca, que siga diciendo
+ *  que es el RCSMM: «RCSMM», o «Real Conservatorio Superior de Música» y «Madrid» (otro, p. ej. el de Granada, no vale). */
+function fichaEs(f, conocido) {
+  const n = normalizar(f?.Centro);
+  if (n && n === normalizar(conocido.Centro)) return true;
+  return esRcsmm(conocido.Centro) && (/\brcsmm\b/.test(n) || (n.includes('real conservatorio superior de musica') && /\bmadrid\b/.test(n)));
+}
+
 /** '2026-12-10' → '10/12/2026' (formato del selector de fecha oficial) */
 export function aFechaAulario(iso) {
   const [y, m, d] = iso.split('-');
@@ -105,6 +152,7 @@ export class Aulario {
     this.ahoraMs = ahoraMs;
     this.observar = null;
     this.centro = null;
+    this.listaRotaVista = null; // el error de la lista de centros, si en esta pasada ya contestó algo que no sirve
     this.sesion = null;
     this.peticiones = 0;
     this.frenoHasta = 0; // hasta cuándo callarse tras un 403/429
@@ -231,11 +279,25 @@ export class Aulario {
     );
   }
 
-  /** Localiza el RCSMM (o el centro indicado por nombre exacto o IDCentro). */
+  /** Localiza el RCSMM (o el centro indicado por nombre exacto o IDCentro). Si la lista de centros contesta algo que no
+   *  sirve, lo confirma con su ficha sola (#confirmarConocido) y deja en `centro.conocido` por qué. `op`: como en post(),
+   *  o una función que lo da (se calcula al salir cada petición: la lista y, si hace falta, la ficha). */
   async buscarCentro(preferido = this.centroPreferido, op = {}) {
-    const d = await this.post('selcentro.php', {}, op);
-    const lista = Array.isArray(d?.Centros) ? d.Centros : [];
-    if (!lista.length) throw new ErrorAulario('centro', 'El Aulario no devolvió la lista de centros');
+    const conocido = centroConocido(preferido);
+    // (si en esta pasada la lista ya contestó algo que no sirve, no se pide otra vez entera: solo la ficha)
+    if (this.listaRotaVista && conocido) return this.#confirmarConocido(conocido, this.listaRotaVista, op);
+    let lista;
+    try {
+      const d = await this.post('selcentro.php', {}, opAhora(op));
+      lista = Array.isArray(d?.Centros) ? d.Centros : [];
+      if (!lista.length) throw new ErrorAulario('centro', 'El Aulario no devolvió la lista de centros');
+    } catch (e) {
+      if (!conocido || !listaRota(e)) throw e;
+      this.listaRotaVista = e;
+      // (si mientras tanto otra petición ya lo sacó, p. ej. el relevo de la volea, no hace falta pedir la ficha)
+      if (this.centro) return this.centro;
+      return this.#confirmarConocido(conocido, e, op);
+    }
     const pref = normalizar(preferido);
     let cands;
     if (pref) {
@@ -262,21 +324,46 @@ export class Aulario {
           : `No encuentro el RCSMM en el Aulario.${parecidos.length ? ` Parecidos: ${parecidos.join(' · ')}.` : ''} Indica el nombre exacto en la variable AULARIO_CENTRO.`,
       );
     }
-    const c = cands[0];
-    // Igual que SelCentroController.js: IDCentro numérico → centro CÓDEX Pro ("CMU"/"X50").
-    // eslint-disable-next-line no-restricted-globals
-    const codexPro = !isNaN(c.IDCentro);
-    this.centro = codexPro
-      ? { nombre: String(c.Centro), codexPro, tipocentro: 'CMU', centro: 'X50', id: String(c.ladb) }
-      : { nombre: String(c.Centro), codexPro, tipocentro: String(c.IDCentro).slice(0, 3), centro: String(c.IDCentro).slice(3), id: String(c.ladb) };
+    this.centro = datosDeCentro(cands[0]);
     return this.centro;
   }
 
-  /** `op` (opcional): intentos y espera por petición, como en post(). */
+  /** Como la app oficial al arrancar con su cookie (su main.js): selcentro.php con {id, tipocentro, centro} devuelve
+   *  solo la ficha de ese centro, que no depende de las bases de datos de los demás. Solo si el Aulario confirma que es
+   *  el centro conocido se entra (y se manda la contraseña): así, con el Aulario caído, la pasada falla como antes y no
+   *  toma su respuesta por una contraseña mala. Sin respuesta, un 5xx o un 403/429 al pedirla: ese error (reintentos y
+   *  frenos de siempre); cualquier otra cosa: el de la lista (`errorLista`). */
+  async #confirmarConocido(conocido, errorLista, op) {
+    const pide = datosDeCentro(conocido);
+    let d;
+    try {
+      d = await this.post('selcentro.php', { id: pide.id, tipocentro: pide.tipocentro, centro: pide.centro }, opAhora(op));
+    } catch (e) {
+      if (!(e instanceof ErrorAulario)) throw e;
+      if (e.motivo !== 'red' && e.status !== 403 && e.status !== 429) throw errorLista;
+      // (el mismo error para los reintentos y frenos de siempre, pero diciendo que falla la ficha porque falla la lista: si
+      //  no, un 500 de la ficha se leería igual que un 500 de la lista)
+      const err = new ErrorAulario(e.motivo, `${e.message} al pedir la ficha del centro ${pide.id} (la lista de centros falla: ${errorLista.message})`);
+      if (e.status !== undefined) err.status = e.status;
+      if (e.noEnviada) err.noEnviada = true;
+      throw err;
+    }
+    const filas = Array.isArray(d?.Centros) ? d.Centros : [];
+    const f = filas.length === 1 && filas[0] && typeof filas[0] === 'object' ? filas[0] : null;
+    if (!f || String(f.ladb) !== String(conocido.ladb) || !fichaEs(f, conocido)) throw errorLista;
+    // (si otra petición a la vez ya lo sacó de la lista entera, manda la lista)
+    if (this.centro && !this.centro.conocido) return this.centro;
+    // Se entra con los datos conocidos, los que se pidieron (como la app oficial con los de su cookie: de la ficha solo
+    // usa el nombre); no con el IDCentro de la ficha, que no se ha comprobado
+    this.centro = { ...datosDeCentro({ ...conocido, Centro: f.Centro }), conocido: errorLista.message };
+    return this.centro;
+  }
+
+  /** `op` (opcional): intentos y espera por petición, como en post() (o una función que los da, como en buscarCentro). */
   async login(usuario, contrasena, op = {}) {
     if (!this.centro) await this.buscarCentro(undefined, op);
     const { id, tipocentro, centro, codexPro } = this.centro;
-    const d = await this.post('login.php', { id, usuario, contrasena, tipocentro, centro }, op);
+    const d = await this.post('login.php', { id, usuario, contrasena, tipocentro, centro }, opAhora(op));
     if (!d || d.Clave === undefined || d.Clave === null || d.Clave === '' || d.Clave === 0) {
       throw new ErrorAulario('credenciales', 'El Aulario no acepta ese usuario y contraseña');
     }

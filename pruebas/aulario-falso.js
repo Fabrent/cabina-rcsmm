@@ -10,7 +10,6 @@ export const AULAS = [
   { codigo: '201', nombre: 'Aula 20', servicios: 'Piano vertical, Atril' },
 ];
 
-const SESION = 'CMU_X50_5_ALUM_4242_xyz';
 const aIso = (s) => {
   const r = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
   return r ? `${r[3]}-${r[2]}-${r[1]}` : null;
@@ -30,7 +29,9 @@ export async function aularioFalso({
   reservas = [],
   sinServidor = false, // sin HTTP: solo `procesar` (la red virtual de las pruebas de la volea lo llama en tiempo virtual)
   maxNumero = 2, // máximo de reservas por día que dicen sus normas (MaximoNumeroReservaAlumnos)
+  ladb = 20, // la base de datos del RCSMM en este Aulario (como en el real: CENTROS_CONOCIDOS de bot/aulario.js)
 } = {}) {
+  const SESION = `CMU_X50_${ladb}_ALUM_4242_xyz`;
   const st = {
     llamadas: {},
     busquedas: [], // { fecha, cuando }
@@ -62,6 +63,13 @@ export async function aularioFalso({
     registro: [], // { cuando, accion, aula, r }: lo que el Aulario atendió, con su hora
     retrasoAperturaMs: 0, // el plazo se abre esto después de su hora (con su reloj en hora)
     contrasenaReserva: null, // si no es null, la contraseña que acepta al reservar (otra que la del login)
+    // La lista de centros (selcentro.php sin filtro): 'bien' | 'sql' (el texto del real desde el 12-12-2026, que no es
+    // JSON) | 'error-json' (el mismo error, ya en JSON) | 'vacia' | 'sin-rcsmm' | 'http500' | 'http404' | 'http403' | 'colgar'
+    listaCentros: 'bien',
+    // La ficha de un centro (selcentro.php filtrado con {id, tipocentro, centro}): 'bien' o uno de los modos de arriba
+    // (u 'otro': la ficha de otro centro)
+    centroFiltrado: 'bien',
+    filtradas: 0, // cuántas veces se pidió la ficha de un centro
   };
   const contar = (k) => (st.llamadas[k] = (st.llamadas[k] || 0) + 1);
   const abierto = (iso, desde = '00:00') =>
@@ -91,15 +99,32 @@ export async function aularioFalso({
       return { ok };
     }
     if (d.fichero === 'selcentro.php') {
-      return {
-        Centros: [
-          { Centro: 'Conservatorio Profesional de Música de Getafe', IDCentro: '28111', ladb: '9' },
-          { Centro: 'Real Conservatorio Superior de Música de Madrid', IDCentro: '28027', ladb: '5' },
-        ],
+      const getafe = { Centro: 'Conservatorio Profesional de Música de Getafe', IDCentro: '28111', ladb: '9' };
+      const rcsmm = { Centro: 'Real Conservatorio Superior de Música de Madrid', IDCentro: ladb, ladb }; // (números, como el real)
+      const SQL = `{"error":{"text":SQLSTATE[HY000] [1049] Unknown database 'codexpro_9'}}`;
+      const modos = {
+        sql: { __texto: SQL },
+        'error-json': { error: { text: "SQLSTATE[HY000] [1049] Unknown database 'codexpro_9'" } },
+        vacia: { Centros: [] },
+        'sin-rcsmm': { Centros: [getafe] },
+        otro: { Centros: [getafe] },
+        http500: { __http: 500 },
+        http404: { __http: 404 },
+        http403: { __http: 403 },
+        colgar: { __colgar: true },
       };
+      if (d.id !== undefined) {
+        // Filtrada (como la app oficial al arrancar con su cookie): solo la ficha de ese centro. Como el real (16-12-2026):
+        // la del RCSMM, el error de la base de datos para el 9 y HTTP 500 para un id que no existe
+        st.filtradas++;
+        if (modos[st.centroFiltrado]) return modos[st.centroFiltrado];
+        if (String(d.id) === String(ladb) && d.tipocentro === 'CMU' && d.centro === 'X50') return { Centros: [rcsmm] };
+        return String(d.id) === '9' ? { __texto: SQL } : { __http: 500 };
+      }
+      return modos[st.listaCentros] || { Centros: [getafe, rcsmm] };
     }
     if (d.fichero === 'login.php') {
-      if (d.id !== '5' || d.tipocentro !== 'CMU' || d.centro !== 'X50') return { error: 'centro' };
+      if (d.id !== String(ladb) || d.tipocentro !== 'CMU' || d.centro !== 'X50') return { error: 'centro' };
       if (d.usuario !== usuario || d.contrasena !== contrasena) return { Clave: '' };
       return { Clave: 4242, Pass: 'xyz', ROL: 'STUDENT' };
     }
@@ -232,6 +257,10 @@ export async function aularioFalso({
     if (salida?.__colgar) return; // no contesta: el cliente tiene que rendirse por tiempo
     if (salida?.__http) {
       res.writeHead(salida.__http, { 'Content-Type': 'text/html' }).end('<html>Bad gateway</html>');
+      return;
+    }
+    if (salida?.__texto != null) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=UTF-8' }).end(salida.__texto); // un texto tal cual (no JSON)
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=UTF-8' }); // como el PHP real

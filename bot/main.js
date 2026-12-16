@@ -521,7 +521,8 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   // llegar): se pide otra vez a la vez y vale la primera que conteste bien (si la 1.ª se quedó colgada, la nueva aún llega)
   const centroConRelevo = async () => {
     const tRelevo = cercaEntrar - 8_000;
-    const p1 = cli.buscarCentro(centroPreferido, opEntrar());
+    // (opEntrar, sin llamarla: cada petición, la lista y, si hace falta, la ficha del centro, toma su espera al salir)
+    const p1 = cli.buscarCentro(centroPreferido, opEntrar);
     if (!enVentana() || tRelevo - ctx.ahora().getTime() < 5_000) return p1;
     let hecho = null;
     const r1 = p1.then(
@@ -537,7 +538,7 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
     if ((cli.frenadoHasta?.() ?? 0) > ctx.ahora().getTime()) return p1;
     log('El Aulario aún no contesta para entrar; lo pido otra vez sin cortar lo de antes');
     try {
-      return await Promise.any([p1, cli.buscarCentro(centroPreferido, opEntrar())]);
+      return await Promise.any([p1, cli.buscarCentro(centroPreferido, opEntrar)]);
     } catch (agg) {
       // (una página de error o una lista vacía de la 2.ª no pesa más que la 1.ª sin respuesta: se sigue intentando; un
       //  403/429 u otro error sí manda)
@@ -583,6 +584,7 @@ async function trabajar(ctx, { usuario, centroPreferido, cliente, enmascarar }) 
   enmascarar(cli.sesion.clave);
   enmascarar(cli.sesion.pass);
   ctx.entro = true; // (para el aviso si luego muere antes de disparar: entró, pero el Aulario falló después)
+  if (cli.centro.conocido) log(`La lista de centros del Aulario falla (${cli.centro.conocido}); entré con la ficha de ${cli.centro.nombre} (el Aulario la confirmó), como la app oficial`);
   estado.centro = { nombre: cli.centro.nombre };
 
   // 4) Normas del conservatorio

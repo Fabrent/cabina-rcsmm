@@ -86,7 +86,7 @@ export function redVirtual(reloj, falso, { ida = 40, vuelta = 40, trabajadores =
         if (hecho || salida?.__colgar) return;
         hecho = true;
         const status = salida?.__http || 200;
-        const cuerpo = salida?.__http ? '<html>Bad gateway</html>' : `\uFEFF${JSON.stringify(salida)}`;
+        const cuerpo = salida?.__http ? '<html>Bad gateway</html>' : salida?.__texto != null ? salida.__texto : `\uFEFF${JSON.stringify(salida)}`;
         ok({ ok: status >= 200 && status < 300, status, headers: new Headers({ date: fecha(finMs) }), text: async () => cuerpo });
       };
       reloj.programar(ida, () => encolar({ fichero, datos, envio, entregar }));

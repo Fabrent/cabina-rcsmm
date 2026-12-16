@@ -201,7 +201,7 @@ python3 herramientas/iconos.py # vuelve a generar los iconos
 | `terceros/` | libsodium.js 0.8.4 (licencia ISC) para el cifrado |
 | `pruebas/` | Pruebas automáticas |
 
-El cliente del Aulario reproduce las mismas llamadas que hace la app web oficial (`selcentro.php`, `login.php`, `addpre.php`, `gestionpre.php`). Las pruebas lo comprueban contra un Aulario simulado; contra el real solo se puede comprobar con una cuenta real, así que **la primera reserva de verdad es la prueba definitiva**: mira *Mis días* y la pestaña *Actions* del repositorio privado. Si CÓDEX cambia su Aulario, el bot puede dejar de funcionar y la app lo mostrará como error.
+El cliente del Aulario reproduce las mismas llamadas que hace la app web oficial (`selcentro.php`, `login.php`, `addpre.php`, `gestionpre.php`). Si la lista de centros (`selcentro.php`) contesta, pero con algo que no sirve (un texto que no es JSON o sin centros), el bot pide solo la ficha del RCSMM (IDCentro 20), como la app oficial al arrancar con el centro guardado en su cookie, y entra con esos datos si el Aulario confirma la ficha; sin esa confirmación no manda la contraseña (con un error HTTP o sin respuesta, lo de siempre). Desde el 12-12-2026 esa lista responde con un error de la base de datos de otro centro. Las pruebas lo comprueban contra un Aulario simulado; contra el real solo se puede comprobar con una cuenta real, así que **la primera reserva de verdad es la prueba definitiva**: mira *Mis días* y la pestaña *Actions* del repositorio privado. Si CÓDEX cambia su Aulario, el bot puede dejar de funcionar y la app lo mostrará como error.
 
 Licencia MIT.
 
