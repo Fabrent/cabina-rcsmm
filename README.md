@@ -207,4 +207,4 @@ Licencia MIT.
 
 ---
 
-<sub>Developed by superbaby</sub>
+<sub>Developed by fabrent</sub>
